@@ -1,0 +1,57 @@
+
+# Python cache
+__pycache__/
+*.py[cod]
+*$py.class
+
+# Virtual environments
+venv/
+.venv/
+env/
+
+# Environment variables and secrets
+.env
+.env.*
+!.env.example
+
+# IDE and editor
+.vscode/
+.idea/
+
+# OS files
+.DS_Store
+Thumbs.db
+desktop.ini
+
+# Logs
+*.log
+logs/
+
+# Test and coverage
+.pytest_cache/
+.coverage
+htmlcov/
+
+# Jupyter
+.ipynb_checkpoints/
+
+# Generated PDF processing outputs
+parsed_output/
+
+# Vector database
+vector_db/
+
+# Model cache
+.cache/
+huggingface_cache/
+
+# Temporary files
+*.tmp
+*.bak
+temp/
+tmp/
+
+# Build artifacts
+build/
+dist/
+*.egg-info/
