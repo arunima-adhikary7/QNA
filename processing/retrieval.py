@@ -1,651 +1,1274 @@
 
-from pathlib import Path
-from collections import Counter
-import math
 import re
+import time
+import numpy as np
 
-import chromadb
-from sentence_transformers import SentenceTransformer
+from collections import defaultdict
+from difflib import SequenceMatcher
+
+from redis.commands.search.query import Query
+
+from processing.vector_store import (
+    get_redis_client,
+    ensure_vector_index,
+    INDEX_NAME,
+)
+
+from processing.embedding_model import encode_texts
 
 
-# ---------------------------------------------------------
+# =========================================================
 # CONFIGURATION
-# ---------------------------------------------------------
+# =========================================================
 
-PROJECT_ROOT = Path(__file__).resolve().parent.parent
-VECTOR_DB_DIR = PROJECT_ROOT / "vector_db"
+DEFAULT_TOP_K = 5
 
-COLLECTION_NAME = "pdf_documents"
-MODEL_NAME = "sentence-transformers/all-MiniLM-L6-v2"
-
-DEFAULT_TOP_K = 10
+# Retrieve more candidates than the number finally returned.
 SEMANTIC_MULTIPLIER = 4
+BM25_MULTIPLIER = 4
+
+MAX_CANDIDATES = 40
+
+# Reciprocal Rank Fusion constant.
 RRF_K = 60
 
+MIN_FUZZY_RATIO = 0.88
 
-# ---------------------------------------------------------
-# LAZY INITIALIZATION
-# ---------------------------------------------------------
-
-_embedding_model = None
-_chroma_client = None
-_collection = None
-
-
-def get_embedding_model():
-
-    global _embedding_model
-
-    if _embedding_model is None:
-        _embedding_model = SentenceTransformer(MODEL_NAME)
-
-    return _embedding_model
+STOPWORDS = {
+    "a", "an", "the", "is", "are", "was", "were",
+    "be", "been", "being", "to", "of", "for",
+    "in", "on", "at", "by", "with", "and", "or",
+    "as", "what", "which", "who", "when", "where",
+    "how", "can", "could", "should", "would",
+    "i", "we", "you", "they", "it", "this", "that",
+    "all", "give", "list", "show", "tell", "explain",
+    "please", "me", "my", "your", "their",
+}
 
 
-def get_collection():
+# =========================================================
+# QUERY NORMALIZATION
+# =========================================================
 
-    global _chroma_client, _collection
+def normalize_text(text):
+    """
+    Convert text into a consistent format for comparison.
+    """
 
-    if _collection is None:
+    text = str(text or "").casefold()
+    text = re.sub(r"\s+", " ", text)
 
-        _chroma_client = chromadb.PersistentClient(
-            path=str(VECTOR_DB_DIR)
-        )
-
-        _collection = _chroma_client.get_collection(
-            name=COLLECTION_NAME
-        )
-
-    return _collection
+    return text.strip()
 
 
-# ---------------------------------------------------------
-# QUERY EMBEDDING
-# ---------------------------------------------------------
+def tokenize(text):
+    """
+    Extract words and numbers from text.
 
-def create_query_embedding(query: str) -> list:
+    Examples:
+        "Policyholder servicing" -> ["policyholder", "servicing"]
+        "15 days"                -> ["15", "days"]
+        "non-claim related"      -> ["non-claim", "related"]
+    """
 
-    model = get_embedding_model()
+    normalized = normalize_text(text)
 
-    embedding = model.encode(
-        query,
-        convert_to_numpy=True,
-        normalize_embeddings=True
+    return re.findall(
+        r"\b[a-z0-9]+(?:[-'][a-z0-9]+)*\b",
+        normalized,
     )
 
-    return embedding.tolist()
 
+def meaningful_terms(text):
+    """
+    Remove common stopwords while retaining meaningful
+    words and numbers.
+    """
 
-# ---------------------------------------------------------
-# TEXT TOKENIZATION
-# ---------------------------------------------------------
-
-def tokenize(text: str) -> list:
-
-    words = re.findall(r"[a-zA-Z0-9]+", text.lower())
-
-    stopwords = {
-        "the", "is", "a", "an", "of", "to", "and",
-        "in", "on", "for", "under", "with", "what",
-        "how", "does", "do", "are", "was", "were",
-        "be", "by", "it", "this", "that"
+    return {
+        token
+        for token in tokenize(text)
+        if token not in STOPWORDS and len(token) > 1
     }
 
-    words = [
-        word for word in words
-        if word not in stopwords
-    ]
 
-    # Include adjacent word pairs.
-    # Example: ["sum", "insured"] -> "sum_insured"
-    bigrams = [
-        words[i] + "_" + words[i + 1]
-        for i in range(len(words) - 1)
-    ]
+def ordered_meaningful_terms(text):
+    """
+    Like meaningful_terms(), but preserves the original
+    order and removes repeated terms.
+    """
 
-    return words + bigrams
+    result = []
+
+    seen = set()
+
+    for token in tokenize(text):
+
+        if token in STOPWORDS or len(token) <= 1:
+            continue
+
+        if token not in seen:
+            seen.add(token)
+            result.append(token)
+
+    return result
 
 
-# ---------------------------------------------------------
-# BM25 KEYWORD SEARCH
-# ---------------------------------------------------------
+# =========================================================
+# QUERY EMBEDDING
+# =========================================================
 
-def keyword_search(query: str, documents: list[dict]) -> list[dict]:
+def create_query_embedding(query):
+    """
+    Generate an embedding for the user's question.
 
-    query_terms = tokenize(query)
+    PDF chunk embeddings are already stored in Redis.
+    Only the incoming question needs a new embedding.
+    """
 
-    if not query_terms or not documents:
+    embedding = encode_texts([query])[0]
+
+    return np.asarray(
+        embedding,
+        dtype=np.float32,
+    )
+
+
+# =========================================================
+# REDIS VALUE CONVERSION
+# =========================================================
+
+def decode_value(value):
+    """
+    Redis may return bytes or normal Python values.
+    Convert bytes into strings.
+    """
+
+    if isinstance(value, bytes):
+
+        return value.decode(
+            "utf-8",
+            errors="replace",
+        )
+
+    return value
+
+
+def safe_float(value):
+    """
+    Safely convert a value into float.
+    """
+
+    value = decode_value(value)
+
+    try:
+        return float(value)
+
+    except (ValueError, TypeError):
+        return None
+
+
+def parse_number_list(value):
+    """
+    Convert a comma-separated Redis metadata field
+    into a list of integers.
+    """
+
+    value = decode_value(value)
+
+    if not value:
         return []
 
-    total_docs = len(documents)
+    result = []
 
-    tokenized_documents = [
-        tokenize(item["text"])
-        for item in documents
-    ]
+    for item in str(value).split(","):
 
-    document_lengths = [
-        len(tokens) for tokens in tokenized_documents
-    ]
-
-    average_length = (
-        sum(document_lengths) / total_docs
-        if total_docs else 0
-    )
-
-    document_frequency = Counter()
-
-    for tokens in tokenized_documents:
-        document_frequency.update(set(tokens))
-
-    k1 = 1.5
-    b = 0.75
-
-    scored_documents = []
-
-    for index, item in enumerate(documents):
-
-        frequencies = Counter(tokenized_documents[index])
-        document_length = document_lengths[index]
-
-        score = 0.0
-
-        for term in query_terms:
-
-            frequency = frequencies.get(term, 0)
-
-            if frequency == 0:
-                continue
-
-            df = document_frequency.get(term, 0)
-
-            idf = math.log(
-                1 + (
-                    total_docs - df + 0.5
-                ) / (df + 0.5)
+        try:
+            result.append(
+                int(item.strip())
             )
 
-            denominator = frequency + k1 * (
-                1 - b + b * document_length /
-                max(average_length, 1)
-            )
+        except (ValueError, TypeError):
+            continue
 
-            score += idf * (
-                frequency * (k1 + 1)
-            ) / denominator
-
-        if score > 0:
-
-            result = item.copy()
-            result["keyword_score"] = score
-
-            scored_documents.append(result)
-
-    scored_documents.sort(
-        key=lambda item: item["keyword_score"],
-        reverse=True
-    )
-
-    return scored_documents
+    return result
 
 
-# ---------------------------------------------------------
+# =========================================================
 # METADATA CONVERSION
-# ---------------------------------------------------------
+# =========================================================
 
 def build_chunk(
     chunk_id,
     document,
     metadata,
-    distance=None
+    distance=None,
+    bm25_score=None,
 ):
+    """
+    Convert Redis search results into a consistent
+    Python dictionary.
+    """
 
     metadata = metadata or {}
 
-    page_numbers = metadata.get("page_numbers", "")
+    def optional_int(field):
 
-    if isinstance(page_numbers, str):
+        value = decode_value(
+            metadata.get(field)
+        )
 
-        page_numbers = [
-            int(page)
-            for page in page_numbers.split(",")
-            if page.strip().isdigit()
+        if value is None:
+            return None
+
+        try:
+            return int(float(value))
+
+        except (ValueError, TypeError):
+            return None
+
+    sides_value = decode_value(
+        metadata.get("sides", "")
+    )
+
+    sides = (
+        [
+            item.strip()
+            for item in str(sides_value).split(",")
+            if item.strip()
         ]
-
-    if not page_numbers:
-
-        page = metadata.get("physical_page_number")
-
-        page_numbers = [page] if page is not None else []
+        if sides_value
+        else []
+    )
 
     return {
+        "chunk_id": decode_value(chunk_id),
 
-        "chunk_id": chunk_id,
+        "document_id": decode_value(
+            metadata.get("document_id")
+        ),
 
-        "document_id": metadata.get("document_id"),
+        "text": decode_value(document) or "",
 
-        "text": document,
+        "source_file": decode_value(
+            metadata.get("source_file")
+        ),
 
-        "source_file": metadata.get("source_file"),
-
-        "physical_page_number": metadata.get(
+        "physical_page_number": optional_int(
             "physical_page_number"
         ),
 
-        "page_numbers": page_numbers,
-
-        "start_page": metadata.get(
-            "start_page",
-            min(page_numbers) if page_numbers else None
+        "page_numbers": parse_number_list(
+            metadata.get("page_numbers", "")
         ),
 
-        "end_page": metadata.get(
-            "end_page",
-            max(page_numbers) if page_numbers else None
+        "logical_page_numbers": parse_number_list(
+            metadata.get("logical_page_numbers", "")
         ),
 
-        "chunk_index": metadata.get("chunk_index"),
+        "sides": sides,
 
-        "distance": (
-            float(distance)
-            if distance is not None
-            else 1.0
-        ),
+        "start_page": optional_int("start_page"),
+
+        "end_page": optional_int("end_page"),
+
+        "chunk_index": optional_int("chunk_index"),
+
+        "distance": safe_float(distance),
+
+        "bm25_score": safe_float(bm25_score),
 
         "matched_by_semantic": False,
-        "matched_by_keyword": False
 
+        "matched_by_bm25": False,
+
+        "matched_by_keyword": False,
+
+        "matched_by_phrase": False,
+
+        "matched_by_numeric": False,
+
+        "matched_by_fuzzy": False,
+
+        "match_score": 0.0,
     }
 
 
-# ---------------------------------------------------------
-# REMOVE FULLY DUPLICATED PASSAGES
-# ---------------------------------------------------------
+# =========================================================
+# REDIS DOCUMENT CONVERSION
+# =========================================================
 
-def normalize_text(text: str) -> str:
+def redis_document_to_chunk(
+    doc,
+    distance=None,
+    bm25_score=None,
+):
+    """
+    Convert a Redis Search document into our chunk format.
+    """
 
-    return " ".join(text.lower().split())
-
-
-def remove_duplicate_chunks(chunks: list[dict]) -> list[dict]:
-
-    kept = []
-
-    for current in chunks:
-
-        current_text = normalize_text(current["text"])
-
-        if not current_text:
-            continue
-
-        duplicate = False
-
-        for existing in chunks:
-
-            if current["chunk_id"] == existing["chunk_id"]:
-                continue
-
-            existing_text = normalize_text(existing["text"])
-
-            if (
-                current_text in existing_text
-                and existing["retrieval_score"]
-                >= current["retrieval_score"]
-                and len(existing_text) > len(current_text)
-            ):
-                duplicate = True
-                break
-
-        if not duplicate:
-            kept.append(current)
-
-    return kept
-
-
-# ---------------------------------------------------------
-# MERGE ADJACENT CHUNKS
-# ---------------------------------------------------------
-
-def merge_chunk_text(first_text: str, second_text: str) -> str:
-
-    first = first_text.rstrip()
-    second = second_text.lstrip()
-
-    max_overlap = min(len(first), len(second))
-
-    for overlap_length in range(max_overlap, 39, -1):
-
-        if first[-overlap_length:] == second[:overlap_length]:
-
-            return (
-                first + second[overlap_length:]
-            ).strip()
-
-    return first + "\n\n" + second
-
-
-def merge_adjacent_chunks(chunks: list[dict]) -> list[dict]:
-
-    if not chunks:
-        return []
-
-    ordered = sorted(
-        chunks,
-        key=lambda item: (
-            item.get("document_id") or "",
-            item.get("source_file") or "",
-            item.get("chunk_index")
-            if item.get("chunk_index") is not None
-            else -1
-        )
+    chunk_id = getattr(
+        doc,
+        "id",
+        None,
     )
 
-    merged = []
+    document = getattr(
+        doc,
+        "text",
+        "",
+    )
 
-    for current in ordered:
+    metadata = {
+        "document_id": getattr(
+            doc,
+            "document_id",
+            None,
+        ),
 
-        if not merged:
-            merged.append(current.copy())
-            continue
+        "source_file": getattr(
+            doc,
+            "source_file",
+            None,
+        ),
 
-        previous = merged[-1]
+        "physical_page_number": getattr(
+            doc,
+            "physical_page_number",
+            None,
+        ),
 
-        same_document = (
-            previous.get("document_id")
-            == current.get("document_id")
-        )
+        "page_numbers": getattr(
+            doc,
+            "page_numbers",
+            "",
+        ),
 
-        adjacent_chunks = (
-            previous.get("chunk_index") is not None
-            and current.get("chunk_index")
-            == previous.get("chunk_index") + 1
-        )
+        "logical_page_numbers": getattr(
+            doc,
+            "logical_page_numbers",
+            "",
+        ),
 
-        if same_document and adjacent_chunks:
+        "sides": getattr(
+            doc,
+            "sides",
+            "",
+        ),
 
-            previous["text"] = merge_chunk_text(
-                previous["text"],
-                current["text"]
-            )
+        "start_page": getattr(
+            doc,
+            "start_page",
+            None,
+        ),
 
-            previous["chunk_index_end"] = (
-                current.get("chunk_index")
-            )
+        "end_page": getattr(
+            doc,
+            "end_page",
+            None,
+        ),
 
-            all_pages = list(dict.fromkeys(
-                previous.get("page_numbers", [])
-                + current.get("page_numbers", [])
-            ))
+        "chunk_index": getattr(
+            doc,
+            "chunk_index",
+            None,
+        ),
+    }
 
-            previous["page_numbers"] = [
-                page for page in all_pages
-                if page is not None
-            ]
-
-            if previous["page_numbers"]:
-
-                previous["start_page"] = min(
-                    previous["page_numbers"]
-                )
-
-                previous["end_page"] = max(
-                    previous["page_numbers"]
-                )
-
-            previous["distance"] = min(
-                previous["distance"],
-                current["distance"]
-            )
-
-            previous["retrieval_score"] = max(
-                previous["retrieval_score"],
-                current["retrieval_score"]
-            )
-
-            previous["matched_by_semantic"] = (
-                previous["matched_by_semantic"]
-                or current["matched_by_semantic"]
-            )
-
-            previous["matched_by_keyword"] = (
-                previous["matched_by_keyword"]
-                or current["matched_by_keyword"]
-            )
-
-        else:
-            merged.append(current.copy())
-
-    return merged
+    return build_chunk(
+        chunk_id=chunk_id,
+        document=document,
+        metadata=metadata,
+        distance=distance,
+        bm25_score=bm25_score,
+    )
 
 
-# ---------------------------------------------------------
-# HYBRID RETRIEVAL
-# ---------------------------------------------------------
+# =========================================================
+# REDIS SEARCH FIELD SELECTION
+# =========================================================
 
-def semantic_search(
-    query: str,
-    top_k: int = DEFAULT_TOP_K
-) -> list[dict]:
+def get_return_fields():
+    """
+    These fields must exist in the Redis index schema.
+    """
 
-    query = query.strip()
+    return [
+        "text",
+        "document_id",
+        "source_file",
+        "physical_page_number",
+        "page_numbers",
+        "logical_page_numbers",
+        "sides",
+        "start_page",
+        "end_page",
+        "chunk_index",
+    ]
 
-    if not query:
-        raise ValueError("Search query cannot be empty.")
 
-    if top_k < 1 or top_k > 20:
-        raise ValueError("top_k must be between 1 and 20.")
+# =========================================================
+# SEMANTIC VECTOR SEARCH
+# =========================================================
 
-    collection = get_collection()
+def semantic_vector_search(query, top_k):
+    """
+    Independent semantic retrieval.
 
-    total_vectors = collection.count()
+    Redis compares the question embedding with the
+    embeddings stored for PDF chunks.
+    """
 
-    if total_vectors == 0:
-        return []
+    start = time.perf_counter()
 
-    # ---------------------------------------------
-    # 1. SEMANTIC SEARCH
-    # ---------------------------------------------
+    client = get_redis_client()
 
     query_embedding = create_query_embedding(query)
 
-    semantic_results = collection.query(
-        query_embeddings=[query_embedding],
-        n_results=min(
+    vector_bytes = query_embedding.tobytes()
+
+    search_query = (
+        f"*=>[KNN {top_k} @embedding "
+        f"$vector AS vector_distance]"
+    )
+
+    redis_query = (
+        Query(search_query)
+        .sort_by("vector_distance")
+        .return_fields(
+            *get_return_fields(),
+            "vector_distance",
+        )
+        .paging(0, top_k)
+        .dialect(2)
+    )
+
+    results = client.ft(INDEX_NAME).search(
+        redis_query,
+        query_params={
+            "vector": vector_bytes,
+        },
+    )
+
+    chunks = []
+
+    for doc in results.docs:
+
+        distance = getattr(
+            doc,
+            "vector_distance",
+            None,
+        )
+
+        chunk = redis_document_to_chunk(
+            doc,
+            distance=distance,
+        )
+
+        if chunk["text"].strip():
+
+            chunk["matched_by_semantic"] = True
+
+            chunks.append(chunk)
+
+    elapsed = (
+        time.perf_counter() - start
+    ) * 1000
+
+    print(
+        f"[RETRIEVAL] Semantic search: "
+        f"{elapsed:.2f} ms | "
+        f"Results: {len(chunks)}"
+    )
+
+    return chunks
+
+
+# =========================================================
+# BM25 QUERY CONSTRUCTION
+# =========================================================
+
+def build_bm25_query(query):
+    """
+    Build an independent Redis full-text search query.
+
+    Only alphanumeric tokens are used. This avoids
+    inserting Redis query operators or special
+    punctuation from the user's question.
+
+    Example:
+
+        "Policyholder servicing turnaround times"
+
+    becomes approximately:
+
+        @text:(policyholder|servicing|turnaround|times)
+
+    Redis uses its full-text relevance scoring for
+    this search.
+    """
+
+    terms = ordered_meaningful_terms(query)
+
+    if not terms:
+        return None
+
+    # The terms are extracted using our alphanumeric
+    # tokenizer, so query operators cannot be injected.
+    term_expression = "|".join(terms)
+
+    return f"@text:({term_expression})"
+
+
+# =========================================================
+# INDEPENDENT BM25 SEARCH
+# =========================================================
+
+def bm25_text_search(query, top_k):
+    """
+    Independent lexical retrieval using Redis Search.
+
+    Unlike reranking, this search can retrieve chunks
+    that semantic vector search did not return.
+    """
+
+    start = time.perf_counter()
+
+    client = get_redis_client()
+
+    bm25_query_string = build_bm25_query(query)
+
+    if not bm25_query_string:
+
+        print(
+            "[RETRIEVAL] BM25 skipped: "
+            "no meaningful query terms."
+        )
+
+        return []
+
+    redis_query = (
+        Query(bm25_query_string)
+        .with_scores()
+        .return_fields(
+            *get_return_fields(),
+        )
+        .paging(0, top_k)
+        .dialect(2)
+    )
+
+    results = client.ft(INDEX_NAME).search(
+        redis_query
+    )
+
+    chunks = []
+
+    for doc in results.docs:
+
+        bm25_score = getattr(
+            doc,
+            "score",
+            None,
+        )
+
+        chunk = redis_document_to_chunk(
+            doc,
+            bm25_score=bm25_score,
+        )
+
+        if chunk["text"].strip():
+
+            chunk["matched_by_bm25"] = True
+
+            chunks.append(chunk)
+
+    elapsed = (
+        time.perf_counter() - start
+    ) * 1000
+
+    print(
+        f"[RETRIEVAL] BM25 search: "
+        f"{elapsed:.2f} ms | "
+        f"Results: {len(chunks)}"
+    )
+
+    return chunks
+
+
+# =========================================================
+# EXACT DUPLICATE REMOVAL
+# =========================================================
+
+def remove_duplicate_chunks(chunks):
+    """
+    Remove identical text chunks from the same document.
+
+    If duplicate entries have different retrieval flags,
+    preserve those flags.
+    """
+
+    unique_chunks = {}
+
+    for chunk in chunks:
+
+        text = normalize_text(
+            chunk.get("text", "")
+        )
+
+        if not text:
+            continue
+
+        document_id = (
+            chunk.get("document_id")
+            or chunk.get("source_file")
+            or ""
+        )
+
+        key = (
+            document_id,
+            text,
+        )
+
+        if key not in unique_chunks:
+
+            unique_chunks[key] = chunk.copy()
+
+            continue
+
+        existing = unique_chunks[key]
+
+        # Preserve retrieval information from both entries.
+        for flag in (
+            "matched_by_semantic",
+            "matched_by_bm25",
+            "matched_by_keyword",
+            "matched_by_phrase",
+            "matched_by_numeric",
+            "matched_by_fuzzy",
+        ):
+
+            existing[flag] = (
+                existing.get(flag, False)
+                or chunk.get(flag, False)
+            )
+
+        # Keep the best available semantic distance.
+        old_distance = existing.get("distance")
+        new_distance = chunk.get("distance")
+
+        if new_distance is not None:
+
+            if (
+                old_distance is None
+                or new_distance < old_distance
+            ):
+
+                existing["distance"] = new_distance
+
+        # Keep the best available BM25 score.
+        old_bm25 = existing.get("bm25_score")
+        new_bm25 = chunk.get("bm25_score")
+
+        if new_bm25 is not None:
+
+            if (
+                old_bm25 is None
+                or new_bm25 > old_bm25
+            ):
+
+                existing["bm25_score"] = new_bm25
+
+    return list(
+        unique_chunks.values()
+    )
+
+
+# =========================================================
+# EXACT PHRASE MATCHING
+# =========================================================
+
+def phrase_match_score(query, text):
+    """
+    Check whether the complete normalized query
+    occurs inside the chunk.
+    """
+
+    query = normalize_text(query)
+
+    text = normalize_text(text)
+
+    if len(query) < 4:
+        return 0.0
+
+    if query in text:
+        return 1.0
+
+    return 0.0
+
+
+# =========================================================
+# KEYWORD MATCHING
+# =========================================================
+
+def keyword_match_score(query, text):
+    """
+    Calculate the fraction of meaningful query terms
+    found in the chunk.
+    """
+
+    query_terms = meaningful_terms(query)
+
+    text_terms = set(
+        tokenize(text)
+    )
+
+    if not query_terms:
+        return 0.0
+
+    matched = query_terms.intersection(
+        text_terms
+    )
+
+    return (
+        len(matched) / len(query_terms)
+    )
+
+
+# =========================================================
+# NUMERIC AND DURATION MATCHING
+# =========================================================
+
+def extract_numeric_terms(text):
+    """
+    Extract numbers with optional units.
+
+    Examples:
+        15 days
+        6 months
+        30
+        12.5%
+        24 hours
+    """
+
+    pattern = (
+        r"\b\d+(?:\.\d+)?"
+        r"\s*(?:days?|months?|years?|hours?|minutes?|%)?"
+        r"(?=\s|$|[.,;:])"
+    )
+
+    matches = re.findall(
+        pattern,
+        normalize_text(text),
+    )
+
+    return {
+        re.sub(r"\s+", " ", item).strip()
+        for item in matches
+    }
+
+
+def numeric_match_score(query, text):
+    """
+    Check whether numbers and durations from the
+    question are also present in the chunk.
+    """
+
+    query_numbers = extract_numeric_terms(query)
+
+    if not query_numbers:
+        return 0.0
+
+    text_numbers = extract_numeric_terms(text)
+
+    matched = query_numbers.intersection(
+        text_numbers
+    )
+
+    return (
+        len(matched) / len(query_numbers)
+    )
+
+
+# =========================================================
+# FUZZY MATCHING
+# =========================================================
+
+def fuzzy_match_score(query, text):
+    """
+    Allow small spelling differences between query
+    terms and chunk terms.
+
+    This is applied only to retrieved candidates,
+    not to every chunk in Redis.
+    """
+
+    query_terms = meaningful_terms(query)
+
+    text_terms = meaningful_terms(text)
+
+    if not query_terms or not text_terms:
+        return 0.0
+
+    total_score = 0.0
+
+    for query_term in query_terms:
+
+        if query_term in text_terms:
+
+            total_score += 1.0
+
+            continue
+
+        best_ratio = max(
+            (
+                SequenceMatcher(
+                    None,
+                    query_term,
+                    text_term,
+                ).ratio()
+                for text_term in text_terms
+            ),
+            default=0.0,
+        )
+
+        if best_ratio >= MIN_FUZZY_RATIO:
+
+            total_score += best_ratio
+
+    return (
+        total_score / len(query_terms)
+    )
+
+
+# =========================================================
+# RECIPROCAL RANK FUSION
+# =========================================================
+
+def reciprocal_rank_fusion(result_lists):
+    """
+    Combine independent ranked result lists.
+
+    Formula:
+
+        RRF score = 1 / (RRF_K + rank)
+
+    A chunk appearing in both semantic and BM25
+    results receives contributions from both lists.
+    """
+
+    fused_scores = defaultdict(float)
+
+    chunks_by_id = {}
+
+    for result_list in result_lists:
+
+        for rank, chunk in enumerate(
+            result_list,
+            start=1,
+        ):
+
+            chunk_id = chunk.get("chunk_id")
+
+            if not chunk_id:
+                continue
+
+            fused_scores[chunk_id] += (
+                1.0 / (RRF_K + rank)
+            )
+
+            if chunk_id not in chunks_by_id:
+
+                chunks_by_id[chunk_id] = chunk.copy()
+
+            else:
+
+                existing = chunks_by_id[chunk_id]
+
+                for flag in (
+                    "matched_by_semantic",
+                    "matched_by_bm25",
+                ):
+
+                    existing[flag] = (
+                        existing.get(flag, False)
+                        or chunk.get(flag, False)
+                    )
+
+                # Preserve the best available distances.
+                old_distance = existing.get("distance")
+                new_distance = chunk.get("distance")
+
+                if new_distance is not None:
+
+                    if (
+                        old_distance is None
+                        or new_distance < old_distance
+                    ):
+
+                        existing["distance"] = new_distance
+
+                # Preserve the best available BM25 score.
+                old_bm25 = existing.get("bm25_score")
+                new_bm25 = chunk.get("bm25_score")
+
+                if new_bm25 is not None:
+
+                    if (
+                        old_bm25 is None
+                        or new_bm25 > old_bm25
+                    ):
+
+                        existing["bm25_score"] = new_bm25
+
+    ranked = sorted(
+        fused_scores.items(),
+        key=lambda item: item[1],
+        reverse=True,
+    )
+
+    results = []
+
+    for chunk_id, score in ranked:
+
+        chunk = chunks_by_id[chunk_id].copy()
+
+        chunk["rrf_score"] = score
+
+        chunk["match_score"] = score
+
+        results.append(chunk)
+
+    return results
+
+
+# =========================================================
+# HYBRID TEXT RERANKING
+# =========================================================
+
+def hybrid_rerank(query, chunks):
+    """
+    Rerank the fused candidate pool using additional
+    text matching signals.
+
+    RRF remains the primary retrieval score.
+
+    Text matching adds smaller bonuses. These values
+    are ranking heuristics, not probabilities.
+    """
+
+    start = time.perf_counter()
+
+    ranked = []
+
+    for chunk in chunks:
+
+        text = chunk.get("text", "")
+
+        phrase_score = phrase_match_score(
+            query,
+            text,
+        )
+
+        keyword_score = keyword_match_score(
+            query,
+            text,
+        )
+
+        numeric_score = numeric_match_score(
+            query,
+            text,
+        )
+
+        fuzzy_score = fuzzy_match_score(
+            query,
+            text,
+        )
+
+        chunk["matched_by_phrase"] = (
+            phrase_score > 0
+        )
+
+        chunk["matched_by_keyword"] = (
+            keyword_score > 0
+        )
+
+        chunk["matched_by_numeric"] = (
+            numeric_score > 0
+        )
+
+        chunk["matched_by_fuzzy"] = (
+            fuzzy_score > 0
+        )
+
+        # RRF is the main score.
+        rrf_score = chunk.get(
+            "rrf_score",
+            0.0,
+        )
+
+        # Small text-matching bonuses.
+        text_bonus = (
+            phrase_score * 0.020
+            + keyword_score * 0.015
+            + numeric_score * 0.010
+            + fuzzy_score * 0.005
+        )
+
+        final_score = (
+            rrf_score + text_bonus
+        )
+
+        chunk["text_bonus"] = text_bonus
+
+        chunk["match_score"] = final_score
+
+        ranked.append(chunk)
+
+    ranked.sort(
+        key=lambda item: (
+            item["match_score"],
+            item.get("rrf_score", 0.0),
+        ),
+        reverse=True,
+    )
+
+    elapsed = (
+        time.perf_counter() - start
+    ) * 1000
+
+    print(
+        f"[RETRIEVAL] Text reranking: "
+        f"{elapsed:.2f} ms"
+    )
+
+    return ranked
+
+
+# =========================================================
+# MAIN HYBRID SEARCH
+# =========================================================
+
+def hybrid_search(
+    query: str,
+    top_k: int = DEFAULT_TOP_K,
+) -> list[dict]:
+    """
+    Complete retrieval pipeline:
+
+        1. Check Redis index.
+        2. Semantic vector search.
+        3. Independent BM25 text search.
+        4. Reciprocal Rank Fusion.
+        5. Remove duplicate chunks.
+        6. Phrase, keyword, numeric and fuzzy reranking.
+        7. Return the best top_k chunks.
+    """
+
+    total_start = time.perf_counter()
+
+    query = str(query or "").strip()
+
+    if not query:
+
+        raise ValueError(
+            "Search query cannot be empty."
+        )
+
+    if top_k < 1 or top_k > 20:
+
+        raise ValueError(
+            "top_k must be between 1 and 20."
+        )
+
+    # -----------------------------------------------------
+    # 1. Ensure Redis index exists
+    # -----------------------------------------------------
+
+    index_start = time.perf_counter()
+
+    ensure_vector_index()
+
+    index_time = (
+        time.perf_counter() - index_start
+    ) * 1000
+
+    # -----------------------------------------------------
+    # 2. Determine candidate pool size
+    # -----------------------------------------------------
+
+    candidate_k = min(
+        max(
             top_k * SEMANTIC_MULTIPLIER,
-            total_vectors
+            top_k,
         ),
-        include=[
-            "documents",
-            "metadatas",
-            "distances"
+        MAX_CANDIDATES,
+    )
+
+    bm25_candidate_k = min(
+        max(
+            top_k * BM25_MULTIPLIER,
+            top_k,
+        ),
+        MAX_CANDIDATES,
+    )
+
+    # -----------------------------------------------------
+    # 3. Independent semantic retrieval
+    # -----------------------------------------------------
+
+    semantic_chunks = semantic_vector_search(
+        query=query,
+        top_k=candidate_k,
+    )
+
+    # -----------------------------------------------------
+    # 4. Independent BM25 retrieval
+    # -----------------------------------------------------
+
+    bm25_chunks = bm25_text_search(
+        query=query,
+        top_k=bm25_candidate_k,
+    )
+
+    # -----------------------------------------------------
+    # 5. Combine semantic and BM25 using RRF
+    # -----------------------------------------------------
+
+    fusion_start = time.perf_counter()
+
+    fused_chunks = reciprocal_rank_fusion(
+        [
+            semantic_chunks,
+            bm25_chunks,
         ]
     )
 
-    semantic_documents = (
-        semantic_results.get("documents", [[]])[0]
-    )
+    fusion_time = (
+        time.perf_counter() - fusion_start
+    ) * 1000
 
-    semantic_metadatas = (
-        semantic_results.get("metadatas", [[]])[0]
-    )
+    # -----------------------------------------------------
+    # 6. Remove duplicate text chunks
+    # -----------------------------------------------------
 
-    semantic_distances = (
-        semantic_results.get("distances", [[]])[0]
-    )
-
-    semantic_ids = semantic_results.get("ids", [[]])[0]
-
-    semantic_chunks = []
-
-    for rank, values in enumerate(
-        zip(
-            semantic_ids,
-            semantic_documents,
-            semantic_metadatas,
-            semantic_distances
-        ),
-        start=1
-    ):
-
-        chunk_id, document, metadata, distance = values
-
-        if not document:
-            continue
-
-        chunk = build_chunk(
-            chunk_id,
-            document,
-            metadata,
-            distance
-        )
-
-        chunk["matched_by_semantic"] = True
-
-        chunk["semantic_rank"] = rank
-
-        chunk["retrieval_score"] = (
-            1.0 / (RRF_K + rank)
-        )
-
-        semantic_chunks.append(chunk)
-
-    # ---------------------------------------------
-    # 2. GET ALL CHUNKS FOR KEYWORD SEARCH
-    # ---------------------------------------------
-
-    all_results = collection.get(
-        include=[
-            "documents",
-            "metadatas"
-        ]
-    )
-
-    all_ids = all_results.get("ids", [])
-    all_documents = all_results.get("documents", [])
-    all_metadatas = all_results.get("metadatas", [])
-
-    all_chunks = []
-
-    for chunk_id, document, metadata in zip(
-        all_ids,
-        all_documents,
-        all_metadatas
-    ):
-
-        if not document:
-            continue
-
-        all_chunks.append(
-            build_chunk(
-                chunk_id,
-                document,
-                metadata
-            )
-        )
-
-    # ---------------------------------------------
-    # 3. KEYWORD SEARCH
-    # ---------------------------------------------
-
-    keyword_chunks = keyword_search(
-        query,
-        all_chunks
-    )
-
-    keyword_chunks = keyword_chunks[
-        :min(top_k * SEMANTIC_MULTIPLIER, total_vectors)
-    ]
-
-    # ---------------------------------------------
-    # 4. RECIPROCAL RANK FUSION
-    # ---------------------------------------------
-
-    combined = {}
-
-    for chunk in semantic_chunks:
-
-        chunk_id = chunk["chunk_id"]
-
-        combined[chunk_id] = chunk
-
-    for rank, keyword_chunk in enumerate(
-        keyword_chunks,
-        start=1
-    ):
-
-        chunk_id = keyword_chunk["chunk_id"]
-
-        keyword_score = (
-            1.0 / (RRF_K + rank)
-        )
-
-        if chunk_id in combined:
-
-            combined[chunk_id]["retrieval_score"] += (
-                keyword_score
-            )
-
-            combined[chunk_id]["matched_by_keyword"] = True
-
-            combined[chunk_id]["keyword_score"] = (
-                keyword_chunk["keyword_score"]
-            )
-
-        else:
-
-            keyword_chunk["matched_by_keyword"] = True
-
-            keyword_chunk["keyword_rank"] = rank
-
-            keyword_chunk["retrieval_score"] = keyword_score
-
-            combined[chunk_id] = keyword_chunk
-
-    retrieved_chunks = list(combined.values())
-
-    # ---------------------------------------------
-    # 5. SORT COMBINED RESULTS
-    # ---------------------------------------------
-
-    retrieved_chunks.sort(
-        key=lambda item: item["retrieval_score"],
-        reverse=True
-    )
-
-    # ---------------------------------------------
-    # 6. REMOVE DUPLICATES
-    # ---------------------------------------------
+    dedup_start = time.perf_counter()
 
     unique_chunks = remove_duplicate_chunks(
-        retrieved_chunks
+        fused_chunks
     )
 
-    # ---------------------------------------------
-    # 7. MERGE ADJACENT CHUNKS
-    # ---------------------------------------------
+    dedup_time = (
+        time.perf_counter() - dedup_start
+    ) * 1000
 
-    final_chunks = merge_adjacent_chunks(
-        unique_chunks
+    # -----------------------------------------------------
+    # 7. Text-based reranking
+    # -----------------------------------------------------
+
+    ranked_chunks = hybrid_rerank(
+        query=query,
+        chunks=unique_chunks,
     )
 
-    final_chunks.sort(
-        key=lambda item: item["retrieval_score"],
-        reverse=True
+    # -----------------------------------------------------
+    # 8. Return final results
+    # -----------------------------------------------------
+
+    final_chunks = ranked_chunks[:top_k]
+
+    total_time = (
+        time.perf_counter() - total_start
+    ) * 1000
+
+    # -----------------------------------------------------
+    # 9. Performance information
+    # -----------------------------------------------------
+
+    print(
+        "\n========== HYBRID SEARCH SUMMARY =========="
     )
 
-    return final_chunks[:top_k]
+    print(
+        f"[RETRIEVAL] Index check: "
+        f"{index_time:.2f} ms"
+    )
+
+    print(
+        f"[RETRIEVAL] Semantic candidates: "
+        f"{len(semantic_chunks)}"
+    )
+
+    print(
+        f"[RETRIEVAL] BM25 candidates: "
+        f"{len(bm25_chunks)}"
+    )
+
+    print(
+        f"[RETRIEVAL] Fused candidates: "
+        f"{len(fused_chunks)}"
+    )
+
+    print(
+        f"[RETRIEVAL] Unique chunks: "
+        f"{len(unique_chunks)}"
+    )
+
+    print(
+        f"[RETRIEVAL] Final chunks: "
+        f"{len(final_chunks)}"
+    )
+
+    print(
+        f"[RETRIEVAL] RRF fusion: "
+        f"{fusion_time:.2f} ms"
+    )
+
+    print(
+        f"[RETRIEVAL] Duplicate removal: "
+        f"{dedup_time:.2f} ms"
+    )
+
+    print(
+        f"[RETRIEVAL] Total retrieval: "
+        f"{total_time:.2f} ms"
+    )
+
+    print(
+        "============================================\n"
+    )
+
+    return final_chunks
 
 
-# ---------------------------------------------------------
-# BACKWARD-COMPATIBLE FUNCTION NAME
-# ---------------------------------------------------------
+# =========================================================
+# BACKWARD-COMPATIBLE FUNCTION NAMES
+# =========================================================
+
+def semantic_search(
+    query: str,
+    top_k: int = DEFAULT_TOP_K,
+) -> list[dict]:
+    """
+    Kept for compatibility with existing API imports.
+
+    This now runs the complete hybrid pipeline.
+    """
+
+    return hybrid_search(
+        query=query,
+        top_k=top_k,
+    )
+
 
 def search_similar_chunks(
     query: str,
-    top_k: int = DEFAULT_TOP_K
+    top_k: int = DEFAULT_TOP_K,
 ) -> list[dict]:
+    """
+    Backward-compatible function for api.py.
+    """
 
-    return semantic_search(
+    return hybrid_search(
         query=query,
-        top_k=top_k
+        top_k=top_k,
     )

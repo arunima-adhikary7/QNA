@@ -2,6 +2,8 @@
 import json
 import re
 import tempfile
+import traceback
+from time import perf_counter
 
 from pathlib import Path
 
@@ -644,23 +646,30 @@ async def vectorize_document():
 # ENDPOINT 4: SEMANTIC SEARCH + OLLAMA + CACHE
 # ---------------------------------------------------------
 
+# ---------------------------------------------------------
+# ENDPOINT 4: SEMANTIC SEARCH + OLLAMA + CACHE
+# ---------------------------------------------------------
+
 @app.post("/ask")
 async def ask_question(request: AskRequest):
+
+    total_start = perf_counter()
 
     question = request.question.strip()
 
     if not question:
-
         raise HTTPException(
             status_code=400,
             detail="Question cannot be empty.",
         )
 
+    timings = {}
+
     try:
 
-        # -------------------------------------------------
-        # STEP 1: CHECK CACHE
-        # -------------------------------------------------
+        # STEP 1: CACHE LOOKUP
+
+        stage_start = perf_counter()
 
         cached_response = await run_in_threadpool(
             get_cached_response,
@@ -668,16 +677,42 @@ async def ask_question(request: AskRequest):
             request.top_k,
         )
 
+        timings["cache_lookup_ms"] = round(
+            (perf_counter() - stage_start) * 1000,
+            2,
+        )
+
         if cached_response is not None:
+
+            print("\n[ASK] CACHE HIT")
+            print("[ASK] Returning saved answer.")
+            print(
+                f"[ASK] Cache lookup: "
+                f"{timings['cache_lookup_ms']} ms"
+            )
+
+            timings["total_ms"] = round(
+                (perf_counter() - total_start) * 1000,
+                2,
+            )
+
+            print(
+                f"[ASK] Total time: "
+                f"{timings['total_ms']} ms"
+            )
 
             return {
                 **cached_response,
                 "cache_hit": True,
+                "timings": timings,
             }
 
-        # -------------------------------------------------
-        # STEP 2: CACHE MISS - SEMANTIC RETRIEVAL
-        # -------------------------------------------------
+        print("\n[ASK] CACHE MISS")
+        print("[ASK] No saved answer. Starting retrieval.")
+
+        # STEP 2: SEMANTIC REDIS RETRIEVAL
+
+        stage_start = perf_counter()
 
         retrieved_chunks = await run_in_threadpool(
             semantic_search,
@@ -685,9 +720,26 @@ async def ask_question(request: AskRequest):
             request.top_k,
         )
 
-        # -------------------------------------------------
-        # STEP 3: GENERATE ANSWER USING OLLAMA
-        # -------------------------------------------------
+        timings["retrieval_ms"] = round(
+            (perf_counter() - stage_start) * 1000,
+            2,
+        )
+
+        print(
+            f"[ASK] Retrieval completed: "
+            f"{timings['retrieval_ms']} ms"
+        )
+
+        print(
+            f"[ASK] Retrieved chunks: "
+            f"{len(retrieved_chunks)}"
+        )
+
+        # STEP 3: OLLAMA GENERATION
+
+        stage_start = perf_counter()
+
+        print("[ASK] Starting Ollama generation...")
 
         answer = await run_in_threadpool(
             generate_answer,
@@ -695,26 +747,21 @@ async def ask_question(request: AskRequest):
             retrieved_chunks,
         )
 
-        # -------------------------------------------------
-        # STEP 4: BUILD SOURCE REFERENCES
-        # -------------------------------------------------
+        timings["ollama_generation_ms"] = round(
+            (perf_counter() - stage_start) * 1000,
+            2,
+        )
+
+        print(
+            f"[ASK] Ollama generation completed: "
+            f"{timings['ollama_generation_ms']} ms"
+        )
+
+        # STEP 4: BUILD SOURCES
 
         sources = []
 
-        seen_sources = set()
-
         for chunk in retrieved_chunks:
-
-            source_key = (
-                chunk.get("source_file"),
-                chunk.get("physical_page_number"),
-                chunk.get("chunk_index"),
-            )
-
-            if source_key in seen_sources:
-                continue
-
-            seen_sources.add(source_key)
 
             sources.append({
                 "document": chunk.get("source_file"),
@@ -725,9 +772,7 @@ async def ask_question(request: AskRequest):
                 "distance": chunk.get("distance"),
             })
 
-        # -------------------------------------------------
-        # STEP 5: BUILD API RESPONSE
-        # -------------------------------------------------
+        # STEP 5: BUILD RESPONSE
 
         response_data = {
             "question": question,
@@ -737,13 +782,11 @@ async def ask_question(request: AskRequest):
             "cache_hit": False,
         }
 
-        # -------------------------------------------------
-        # STEP 6: SAVE SUCCESSFUL RESULT
-        # -------------------------------------------------
+        # STEP 6: SAVE ANSWER IN CACHE
 
-        # Do not cache an empty retrieval result.
-        # This allows a later indexed document to answer it.
         if retrieved_chunks:
+
+            stage_start = perf_counter()
 
             await run_in_threadpool(
                 save_cached_response,
@@ -751,6 +794,29 @@ async def ask_question(request: AskRequest):
                 response_data,
                 request.top_k,
             )
+
+            timings["cache_save_ms"] = round(
+                (perf_counter() - stage_start) * 1000,
+                2,
+            )
+
+            print("[ASK] Answer saved in SQLite cache.")
+
+        # STEP 7: TOTAL TIME
+
+        timings["total_ms"] = round(
+            (perf_counter() - total_start) * 1000,
+            2,
+        )
+
+        response_data["timings"] = timings
+
+        print("\n========== ASK PERFORMANCE ==========")
+
+        for stage, duration in timings.items():
+            print(f"{stage}: {duration} ms")
+
+        print("=====================================\n")
 
         return response_data
 
@@ -762,6 +828,10 @@ async def ask_question(request: AskRequest):
         )
 
     except Exception as error:
+
+        print("\n========== ASK ERROR ==========")
+        traceback.print_exc()
+        print("================================\n")
 
         raise HTTPException(
             status_code=500,

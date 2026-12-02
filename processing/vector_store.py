@@ -4,8 +4,22 @@ import hashlib
 import json
 from pathlib import Path
 
-import chromadb
-from sentence_transformers import SentenceTransformer
+import numpy as np
+import redis
+
+from redis.commands.search.field import (
+    TextField,
+    TagField,
+    NumericField,
+    VectorField,
+)
+from redis.commands.search.index_definition import (
+    IndexDefinition,
+    IndexType,
+)
+from redis.exceptions import ResponseError
+
+from processing.embedding_model import encode_texts
 
 
 # ---------------------------------------------------------
@@ -14,7 +28,7 @@ from sentence_transformers import SentenceTransformer
 
 PROJECT_ROOT = Path(__file__).resolve().parent.parent
 
-MODEL_NAME = "sentence-transformers/all-MiniLM-L6-v2"
+MODEL_DIMENSION = 384
 
 CHUNK_SIZE = 1200
 CHUNK_OVERLAP = 300
@@ -22,64 +36,133 @@ CHUNK_OVERLAP = 300
 VECTOR_DB_DIR = PROJECT_ROOT / "vector_db"
 CHUNK_OUTPUT_DIR = PROJECT_ROOT / "parsed_output" / "chunks"
 
-COLLECTION_NAME = "pdf_documents"
+REDIS_HOST = "localhost"
+REDIS_PORT = 6380
+
+INDEX_NAME = "idx:pdf_chunks"
+KEY_PREFIX = "pdf:chunk:"
 
 BATCH_SIZE = 32
 
+HNSW_M = 16
+EF_CONSTRUCTION = 200
+
 
 # ---------------------------------------------------------
-# 1. LOAD CLEANED DOCUMENT
+# REDIS CONNECTION
 # ---------------------------------------------------------
 
-def load_cleaned_document(json_path: str) -> dict:
+_redis_client = None
 
-    input_path = Path(json_path)
 
-    if not input_path.is_absolute():
-        input_path = PROJECT_ROOT / input_path
+def get_redis_client():
 
-    if not input_path.exists():
-        raise FileNotFoundError(
-            f"Cleaned JSON file not found: {input_path}"
+    global _redis_client
+
+    if _redis_client is None:
+
+        client = redis.Redis(
+            host=REDIS_HOST,
+            port=REDIS_PORT,
+            decode_responses=False,
+            socket_connect_timeout=5,
+            socket_timeout=10,
+            health_check_interval=30,
         )
 
-    with input_path.open("r", encoding="utf-8") as file:
+        client.ping()
+
+        _redis_client = client
+
+    return _redis_client
+
+
+# ---------------------------------------------------------
+# CREATE VECTOR INDEX
+# ---------------------------------------------------------
+
+def ensure_vector_index():
+
+    client = get_redis_client()
+
+    schema = [
+
+        TextField("text"),
+
+        TagField("document_id"),
+        TagField("source_file"),
+
+        NumericField("physical_page_number"),
+        NumericField("start_page"),
+        NumericField("end_page"),
+
+        TagField("page_numbers"),
+        TagField("logical_page_numbers"),
+        TagField("sides"),
+
+        NumericField("chunk_index"),
+        NumericField("character_count"),
+
+        VectorField(
+            "embedding",
+            "HNSW",
+            {
+                "TYPE": "FLOAT32",
+                "DIM": MODEL_DIMENSION,
+                "DISTANCE_METRIC": "COSINE",
+                "M": HNSW_M,
+                "EF_CONSTRUCTION": EF_CONSTRUCTION,
+            },
+        ),
+    ]
+
+    try:
+
+        client.ft(INDEX_NAME).create_index(
+            schema,
+            definition=IndexDefinition(
+                prefix=[KEY_PREFIX],
+                index_type=IndexType.HASH,
+            ),
+        )
+
+        print("Redis vector index created.")
+
+    except ResponseError as error:
+
+        if "already exists" in str(error).lower():
+            print("Redis vector index already exists.")
+        else:
+            raise
+
+
+# ---------------------------------------------------------
+# LOAD CLEANED DOCUMENT
+# ---------------------------------------------------------
+
+def load_cleaned_document(json_path):
+
+    json_path = Path(json_path)
+
+    if not json_path.exists():
+        raise FileNotFoundError(
+            f"Cleaned JSON not found: {json_path}"
+        )
+
+    with open(json_path, "r", encoding="utf-8") as file:
         document = json.load(file)
 
     if not isinstance(document, dict):
-        raise ValueError(
-            "Input JSON must contain a JSON object."
-        )
-
-    logical_pages = document.get("logical_pages")
-    physical_pages = document.get("pages")
-
-    if not isinstance(logical_pages, list):
-        logical_pages = []
-
-    if not isinstance(physical_pages, list):
-        physical_pages = []
-
-    if not logical_pages and not physical_pages:
-        raise ValueError(
-            "Input JSON must contain either "
-            "'logical_pages' or 'pages'."
-        )
+        raise ValueError("Invalid cleaned document format.")
 
     return document
 
 
 # ---------------------------------------------------------
-# 2. GET PAGE TEXT
+# GET PAGE TEXT
 # ---------------------------------------------------------
 
-def get_page_text(page: dict) -> str:
-
-    """
-    Return the best available text representation.
-
-    Cleaned text is preferred when available.
-    """
+def get_page_text(page):
 
     for key in (
         "cleaned_text",
@@ -99,158 +182,98 @@ def get_page_text(page: dict) -> str:
 
 
 # ---------------------------------------------------------
-# 3. SELECT PAGE SOURCE
+# GET DOCUMENT PAGES
 # ---------------------------------------------------------
 
-def get_document_pages(document: dict) -> tuple[list, str]:
+def get_document_pages(document):
 
-    """
-    Prefer logical pages because they represent the
-    separated reading order of two-page spreads.
-
-    Fall back to physical pages if logical pages
-    are unavailable.
-    """
-
-    logical_pages = document.get("logical_pages", [])
+    logical_pages = document.get("logical_pages")
 
     if isinstance(logical_pages, list) and logical_pages:
+        return logical_pages
 
-        print(
-            f"Using {len(logical_pages)} logical pages."
-        )
+    physical_pages = document.get("pages")
 
-        return logical_pages, "logical"
+    if isinstance(physical_pages, list):
+        return physical_pages
 
-    physical_pages = document.get("pages", [])
-
-    if isinstance(physical_pages, list) and physical_pages:
-
-        print(
-            "WARNING: Logical pages are unavailable. "
-            "Using physical pages instead."
-        )
-
-        return physical_pages, "physical"
-
-    raise ValueError(
-        "No usable pages found in the document."
-    )
+    return []
 
 
 # ---------------------------------------------------------
-# 4. PREPARE COMPLETE DOCUMENT TEXT
+# PREPARE DOCUMENT TEXT
 # ---------------------------------------------------------
 
-def prepare_document_text(
-    document: dict
-) -> tuple[str, list[dict]]:
+def prepare_document_text(document):
 
-    """
-    Combine pages into one continuous document.
+    pages = get_document_pages(document)
 
-    Logical pages are preferred.
-
-    Each page's character positions are recorded so that
-    every chunk can retain its source-page metadata.
-
-    Cross-page paragraphs can therefore remain together
-    inside a chunk.
-    """
-
-    document_pages, page_type = get_document_pages(
-        document
-    )
-
-    combined_parts = []
-    page_positions = []
+    combined_text = []
+    page_references = []
 
     current_position = 0
 
-    for page_index, page in enumerate(document_pages):
-
-        if not isinstance(page, dict):
-            continue
+    for page in pages:
 
         page_text = get_page_text(page)
 
         if not page_text:
             continue
 
-        physical_page_number = page.get(
+        if combined_text:
+
+            combined_text.append("\n\n")
+            current_position += 2
+
+        start = current_position
+
+        combined_text.append(page_text)
+
+        current_position += len(page_text)
+
+        end = current_position
+
+        physical_page = page.get(
             "physical_page_number",
-            page.get("page_number", page_index + 1)
+            page.get("page_number")
         )
 
-        logical_page_number = page.get(
-            "logical_page_number"
+        logical_page = page.get(
+            "logical_page_number",
+            page.get("logical_page")
         )
 
         side = page.get("side")
 
-        separator = "\n\n" if combined_parts else ""
+        page_references.append({
 
-        current_position += len(separator)
+            "start": start,
+            "end": end,
 
-        start_position = current_position
-        end_position = start_position + len(page_text)
-
-        combined_parts.append(page_text)
-
-        page_positions.append({
-
-            "physical_page_number": (
-                int(physical_page_number)
-                if physical_page_number is not None
-                else None
-            ),
-
-            "logical_page_number": (
-                int(logical_page_number)
-                if logical_page_number is not None
-                else None
-            ),
-
-            "side": (
-                str(side)
-                if side is not None
-                else None
-            ),
-
-            "start": start_position,
-            "end": end_position
+            "physical_page_number": physical_page,
+            "logical_page_number": logical_page,
+            "side": side,
 
         })
 
-        current_position = end_position
-
-    complete_text = "\n\n".join(combined_parts)
-
-    if page_type == "logical":
-        print("Document preparation: logical-page order")
-    else:
-        print("Document preparation: physical-page order")
-
-    return complete_text, page_positions
+    return "".join(combined_text), page_references
 
 
 # ---------------------------------------------------------
-# 5. SPLIT COMPLETE DOCUMENT INTO OVERLAPPING CHUNKS
+# SPLIT DOCUMENT INTO CHUNKS
 # ---------------------------------------------------------
 
 def split_document_text(
-    text: str,
-    chunk_size: int = CHUNK_SIZE,
-    overlap: int = CHUNK_OVERLAP
-) -> list[dict]:
+    text,
+    chunk_size=CHUNK_SIZE,
+    overlap=CHUNK_OVERLAP
+):
 
-    if not text.strip():
+    if not text:
         return []
 
     if chunk_size <= 0:
-        raise ValueError(
-            "chunk_size must be greater than zero."
-        )
+        raise ValueError("chunk_size must be positive.")
 
     if overlap < 0 or overlap >= chunk_size:
         raise ValueError(
@@ -264,64 +287,43 @@ def split_document_text(
 
     while start < text_length:
 
-        end = min(
-            start + chunk_size,
-            text_length
-        )
+        end = min(start + chunk_size, text_length)
 
         if end < text_length:
 
-            search_start = (
-                start + int(chunk_size * 0.65)
-            )
-
-            newline_position = text.rfind(
-                "\n",
-                search_start,
-                end
-            )
-
-            space_position = text.rfind(
-                " ",
-                search_start,
-                end
-            )
-
             boundary = max(
-                newline_position,
-                space_position
+                text.rfind("\n", start, end),
+                text.rfind(" ", start, end),
             )
 
-            if boundary > start:
+            if boundary > start + chunk_size // 2:
                 end = boundary
 
         chunk_text = text[start:end].strip()
 
         if chunk_text:
-
             chunks.append({
-
+                "text": chunk_text,
                 "start": start,
                 "end": end,
-                "text": chunk_text
-
             })
 
         if end >= text_length:
             break
 
-        next_start = max(
-            start + 1,
-            end - overlap
-        )
+        next_start = end - overlap
 
-        # Avoid beginning in the middle of a word.
+        # Avoid starting in the middle of a word.
         while (
-            next_start < end
+            next_start < text_length
+            and next_start > 0
             and not text[next_start - 1].isspace()
             and not text[next_start].isspace()
         ):
             next_start += 1
+
+        if next_start <= start:
+            next_start = end
 
         start = next_start
 
@@ -329,105 +331,79 @@ def split_document_text(
 
 
 # ---------------------------------------------------------
-# 6. FIND PAGE REFERENCES COVERED BY EACH CHUNK
+# GET PAGE REFERENCES FOR A CHUNK
 # ---------------------------------------------------------
 
 def get_chunk_page_references(
-    chunk_start: int,
-    chunk_end: int,
-    page_positions: list[dict]
-) -> list[dict]:
+    chunk_start,
+    chunk_end,
+    page_references
+):
 
-    references = []
+    matched = []
 
-    for page in page_positions:
+    for page in page_references:
 
-        if (
+        overlaps = (
             chunk_start < page["end"]
             and chunk_end > page["start"]
-        ):
+        )
 
-            references.append({
+        if overlaps:
+            matched.append(page.copy())
 
-                "physical_page_number": (
-                    page["physical_page_number"]
-                ),
-
-                "logical_page_number": (
-                    page["logical_page_number"]
-                ),
-
-                "side": page["side"]
-
-            })
-
-    return references
+    return matched
 
 
 # ---------------------------------------------------------
-# 7. CREATE DOCUMENT CHUNKS
+# CREATE DOCUMENT CHUNKS
 # ---------------------------------------------------------
 
 def create_document_chunks(
-    document: dict,
-    source_name: str
-) -> list[dict]:
+    document,
+    source_file
+):
 
-    document_id = hashlib.sha256(
-        source_name.encode("utf-8")
-    ).hexdigest()[:16]
+    text, page_references = prepare_document_text(document)
 
-    complete_text, page_positions = prepare_document_text(
-        document
-    )
-
-    if not complete_text:
+    if not text.strip():
         return []
 
-    text_chunks = split_document_text(
-        complete_text
-    )
+    raw_chunks = split_document_text(text)
+
+    document_id = hashlib.sha256(
+        str(source_file).lower().encode("utf-8")
+    ).hexdigest()[:20]
 
     chunks = []
 
-    for chunk_index, chunk in enumerate(text_chunks):
+    for index, raw_chunk in enumerate(raw_chunks):
 
-        page_references = get_chunk_page_references(
-            chunk["start"],
-            chunk["end"],
-            page_positions
+        references = get_chunk_page_references(
+            raw_chunk["start"],
+            raw_chunk["end"],
+            page_references,
         )
 
-        if not page_references:
-            continue
-
-        physical_page_numbers = list(dict.fromkeys(
+        physical_pages = list(dict.fromkeys(
             reference["physical_page_number"]
-            for reference in page_references
+            for reference in references
             if reference["physical_page_number"] is not None
         ))
 
-        logical_page_numbers = list(dict.fromkeys(
+        logical_pages = list(dict.fromkeys(
             reference["logical_page_number"]
-            for reference in page_references
+            for reference in references
             if reference["logical_page_number"] is not None
         ))
 
         sides = list(dict.fromkeys(
             reference["side"]
-            for reference in page_references
+            for reference in references
             if reference["side"] is not None
         ))
 
-        chunk_text = chunk["text"]
-
-        chunk_id_source = (
-            f"{document_id}|{chunk_index}|{chunk_text}"
-        )
-
-        chunk_id = hashlib.sha256(
-            chunk_id_source.encode("utf-8")
-        ).hexdigest()
+        chunk_id = f"{document_id}_{index}"
 
         chunks.append({
 
@@ -435,41 +411,33 @@ def create_document_chunks(
 
             "document_id": document_id,
 
-            "source_file": source_name,
+            "source_file": str(source_file),
 
-            # Backward-compatible physical page metadata.
             "physical_page_number": (
-                physical_page_numbers[0]
-                if physical_page_numbers
-                else None
+                physical_pages[0] if physical_pages else None
             ),
 
             "start_page": (
-                physical_page_numbers[0]
-                if physical_page_numbers
-                else None
+                min(physical_pages) if physical_pages else None
             ),
 
             "end_page": (
-                physical_page_numbers[-1]
-                if physical_page_numbers
-                else None
+                max(physical_pages) if physical_pages else None
             ),
 
-            "page_numbers": physical_page_numbers,
+            "page_numbers": physical_pages,
 
-            # New logical page metadata.
-            "logical_page_numbers": logical_page_numbers,
+            "logical_page_numbers": logical_pages,
 
             "sides": sides,
 
-            "page_references": page_references,
+            "page_references": references,
 
-            "chunk_index": chunk_index,
+            "chunk_index": index,
 
-            "text": chunk_text,
+            "text": raw_chunk["text"],
 
-            "character_count": len(chunk_text)
+            "character_count": len(raw_chunk["text"]),
 
         })
 
@@ -477,357 +445,271 @@ def create_document_chunks(
 
 
 # ---------------------------------------------------------
-# 8. SAVE CHUNKS AS JSON
+# SAVE CHUNKS AS JSON
 # ---------------------------------------------------------
 
-def save_chunks(
-    chunks: list[dict],
-    source_name: str
-) -> Path:
+def save_chunks(chunks, source_file):
 
     CHUNK_OUTPUT_DIR.mkdir(
         parents=True,
         exist_ok=True
     )
 
+    safe_name = Path(source_file).stem
+
     output_path = (
-        CHUNK_OUTPUT_DIR /
-        f"{Path(source_name).stem}_chunks.json"
+        CHUNK_OUTPUT_DIR
+        / f"{safe_name}_chunks.json"
     )
 
-    with output_path.open("w", encoding="utf-8") as file:
+    with open(
+        output_path,
+        "w",
+        encoding="utf-8"
+    ) as file:
 
         json.dump(
-
-            {
-                "source_file": source_name,
-
-                "total_chunks": len(chunks),
-
-                "chunk_size": CHUNK_SIZE,
-
-                "chunk_overlap": CHUNK_OVERLAP,
-
-                "chunking_strategy": (
-                    "logical_document_level_cross_page"
-                ),
-
-                "chunks": chunks
-            },
-
+            chunks,
             file,
-
             ensure_ascii=False,
-
-            indent=2
-
+            indent=2,
         )
 
     return output_path
 
 
 # ---------------------------------------------------------
-# 9. GENERATE EMBEDDINGS AND STORE IN CHROMADB
+# REDIS KEY HELPERS
 # ---------------------------------------------------------
 
-def store_embeddings(
-    chunks: list[dict],
-    batch_size: int = BATCH_SIZE
-) -> dict:
+def get_document_key_prefix(document_id):
+
+    safe_document_id = hashlib.sha256(
+        str(document_id).encode("utf-8")
+    ).hexdigest()[:20]
+
+    return f"{KEY_PREFIX}{safe_document_id}:"
+
+
+def delete_document_vectors(document_id):
+
+    client = get_redis_client()
+
+    prefix = get_document_key_prefix(document_id)
+
+    keys = list(
+        client.scan_iter(
+            match=f"{prefix}*",
+            count=500,
+        )
+    )
+
+    if keys:
+        client.delete(*keys)
+
+    return len(keys)
+
+
+# ---------------------------------------------------------
+# METADATA CONVERSION
+# ---------------------------------------------------------
+
+def metadata_to_redis(chunk):
+
+    metadata = {
+
+        "chunk_id": str(chunk["chunk_id"]),
+
+        "document_id": str(chunk["document_id"]),
+
+        "source_file": str(chunk["source_file"]),
+
+        "text": str(chunk["text"]),
+
+        "page_numbers": ",".join(
+            str(value)
+            for value in chunk.get("page_numbers", [])
+            if value is not None
+        ),
+
+        "logical_page_numbers": ",".join(
+            str(value)
+            for value in chunk.get("logical_page_numbers", [])
+            if value is not None
+        ),
+
+        "sides": ",".join(
+            str(value)
+            for value in chunk.get("sides", [])
+            if value is not None
+        ),
+
+        "chunk_index": int(chunk["chunk_index"]),
+
+        "character_count": int(chunk["character_count"]),
+
+    }
+
+    for field in (
+        "physical_page_number",
+        "start_page",
+        "end_page",
+    ):
+
+        value = chunk.get(field)
+
+        if value is not None:
+            metadata[field] = int(value)
+
+    return metadata
+
+
+# ---------------------------------------------------------
+# STORE EMBEDDINGS IN REDIS
+# ---------------------------------------------------------
+
+def store_embeddings(chunks, batch_size=BATCH_SIZE):
 
     if not chunks:
-        raise ValueError(
-            "No chunks available for embedding."
-        )
+        return 0
 
-    VECTOR_DB_DIR.mkdir(
-        parents=True,
-        exist_ok=True
-    )
+    client = get_redis_client()
 
-    print(
-        f"Loading embedding model: {MODEL_NAME}"
-    )
-
-    model = SentenceTransformer(MODEL_NAME)
-
-    client = chromadb.PersistentClient(
-        path=str(VECTOR_DB_DIR)
-    )
-
-    collection = client.get_or_create_collection(
-
-        name=COLLECTION_NAME,
-
-        metadata={
-            "hnsw:space": "cosine"
-        }
-
-    )
+    ensure_vector_index()
 
     document_id = chunks[0]["document_id"]
 
-    collection.delete(
-        where={
-            "document_id": document_id
-        }
-    )
+    # Remove old vectors belonging to this document.
+    deleted_count = delete_document_vectors(document_id)
 
     print(
-        f"Removed previous vectors for document: {document_id}"
+        f"Deleted {deleted_count} previous vectors "
+        f"for document {document_id}."
     )
 
-    total_stored = 0
+    stored_count = 0
 
-    for start in range(
-        0,
-        len(chunks),
-        batch_size
-    ):
+    for start in range(0, len(chunks), batch_size):
 
-        batch = chunks[
-            start:start + batch_size
-        ]
+        batch = chunks[start:start + batch_size]
 
         texts = [
-            item["text"]
-            for item in batch
+            chunk["text"]
+            for chunk in batch
         ]
 
-        embeddings = model.encode(
+        embeddings = encode_texts(texts)
 
-            texts,
+        pipeline = client.pipeline(transaction=False)
 
-            convert_to_numpy=True,
+        for chunk, embedding in zip(batch, embeddings):
 
-            normalize_embeddings=True,
+            key_prefix = get_document_key_prefix(
+                chunk["document_id"]
+            )
 
-            show_progress_bar=False
+            redis_key = (
+                key_prefix + chunk["chunk_id"]
+            )
 
-        )
+            metadata = metadata_to_redis(chunk)
 
-        ids = [
-            item["chunk_id"]
-            for item in batch
-        ]
+            metadata["embedding"] = (
+                np.asarray(
+                    embedding,
+                    dtype=np.float32
+                ).tobytes()
+            )
 
-        metadatas = []
+            pipeline.hset(
+                redis_key,
+                mapping=metadata
+            )
 
-        for item in batch:
+        pipeline.execute()
 
-            metadatas.append({
-
-                "document_id": item["document_id"],
-
-                "source_file": item["source_file"],
-
-                "physical_page_number": (
-                    item["physical_page_number"]
-                    if item["physical_page_number"] is not None
-                    else -1
-                ),
-
-                "start_page": (
-                    item["start_page"]
-                    if item["start_page"] is not None
-                    else -1
-                ),
-
-                "end_page": (
-                    item["end_page"]
-                    if item["end_page"] is not None
-                    else -1
-                ),
-
-                "page_numbers": ",".join(
-                    str(page)
-                    for page in item["page_numbers"]
-                ),
-
-                "logical_page_numbers": ",".join(
-                    str(page)
-                    for page in item["logical_page_numbers"]
-                ),
-
-                "sides": ",".join(
-                    str(side)
-                    for side in item["sides"]
-                ),
-
-                "chunk_index": item["chunk_index"],
-
-                "character_count": item["character_count"]
-
-            })
-
-        collection.upsert(
-
-            ids=ids,
-
-            documents=texts,
-
-            embeddings=embeddings.tolist(),
-
-            metadatas=metadatas
-
-        )
-
-        total_stored += len(batch)
+        stored_count += len(batch)
 
         print(
-            f"Stored {total_stored}/{len(chunks)} chunks"
+            f"Stored {stored_count}/{len(chunks)} chunks."
         )
 
-    return {
-
-        "collection": COLLECTION_NAME,
-
-        "vector_database": str(VECTOR_DB_DIR),
-
-        "total_chunks_stored": total_stored,
-
-        "embedding_model": MODEL_NAME,
-
-        "embedding_dimension": (
-            model.get_sentence_embedding_dimension()
-        )
-
-    }
+    return stored_count
 
 
 # ---------------------------------------------------------
-# 10. RUN COMPLETE CHUNKING + EMBEDDING PIPELINE
+# COMPLETE VECTOR PIPELINE
 # ---------------------------------------------------------
 
-def run_vector_pipeline(json_path: str) -> dict:
+def run_vector_pipeline(json_path):
 
-    print("\n1. Loading cleaned document...")
+    json_path = Path(json_path)
 
-    document = load_cleaned_document(
-        json_path
+    document = load_cleaned_document(json_path)
+
+    source_file = document.get(
+        "filename",
+        json_path.stem
     )
-
-    source_name = (
-        document.get("source_file")
-        or document.get("filename")
-        or document.get("document")
-        or Path(json_path).stem
-    )
-
-    if not isinstance(source_name, str):
-        source_name = Path(json_path).stem
-
-    print("\n2. Preparing document text...")
-
-    complete_text, page_positions = prepare_document_text(
-        document
-    )
-
-    print(
-        f"Combined text length: {len(complete_text)} characters"
-    )
-
-    print(
-        f"Pages with text: {len(page_positions)}"
-    )
-
-    print("\n3. Creating cross-page chunks...")
 
     chunks = create_document_chunks(
         document,
-        source_name
+        source_file
     )
 
     if not chunks:
-        raise ValueError(
-            "No chunks were created. "
-            "Check the cleaned page text."
-        )
 
-    print(
-        f"Created {len(chunks)} chunks."
-    )
+        return {
+            "status": "failed",
+            "message": "No usable text chunks found.",
+            "chunks_created": 0,
+            "vectors_stored": 0,
+        }
 
-    print("\n4. Saving chunks for inspection...")
-
-    chunks_path = save_chunks(
+    chunk_file = save_chunks(
         chunks,
-        source_name
+        source_file
     )
 
-    print(
-        f"Chunks saved to: {chunks_path}"
-    )
-
-    print("\n5. Generating embeddings and storing vectors...")
-
-    storage_result = store_embeddings(
-        chunks
-    )
-
-    _, page_type = get_document_pages(document)
+    stored_count = store_embeddings(chunks)
 
     return {
 
-        "source_file": source_name,
+        "status": "success",
 
-        "page_type_used": page_type,
+        "source_file": str(source_file),
 
-        "total_pages": len(
-            get_document_pages(document)[0]
-        ),
+        "document_id": chunks[0]["document_id"],
 
-        "pages_with_text": len(page_positions),
+        "chunks_created": len(chunks),
 
-        "total_characters": len(complete_text),
+        "vectors_stored": stored_count,
 
-        "total_chunks": len(chunks),
+        "chunk_output": str(chunk_file),
 
-        "chunking_strategy": (
-            "logical_document_level_cross_page"
-            if page_type == "logical"
-            else "physical_document_level_cross_page"
-        ),
+        "vector_database": "Redis Stack",
 
-        "chunks_json": str(chunks_path),
-
-        "storage": storage_result,
-
-        "status": "completed"
+        "index_name": INDEX_NAME,
 
     }
 
 
 # ---------------------------------------------------------
-# COMMAND LINE ENTRY POINT
+# COMMAND LINE
 # ---------------------------------------------------------
 
 if __name__ == "__main__":
 
-    parser = argparse.ArgumentParser(
-
-        description=(
-            "Create cross-page chunks, generate embeddings "
-            "and store them in ChromaDB."
-        )
-
-    )
+    parser = argparse.ArgumentParser()
 
     parser.add_argument(
-
-        "input_json",
-
-        help="Path to the cleaned JSON document."
-
+        "json_path",
+        help="Path to cleaned document JSON"
     )
 
     args = parser.parse_args()
 
-    result = run_vector_pipeline(
-        args.input_json
-    )
-
-    print("\n========== PIPELINE RESULT ==========")
+    result = run_vector_pipeline(args.json_path)
 
     print(
         json.dumps(
