@@ -1,12 +1,12 @@
 
-import json
+import cv2
 import numpy as np
 
 from layout.layout_detector import analyze_page_image
 
 
 def find_ranges(mask):
-    """Find continuous True ranges in a boolean array."""
+    """Find continuous True ranges."""
 
     ranges = []
     start = None
@@ -32,82 +32,138 @@ def main():
         "Enter rendered image path: "
     ).strip().strip('"')
 
-    try:
-        result = analyze_page_image(image_path)
+    result = analyze_page_image(image_path)
 
-        vertical = np.array(
-            result["vertical_projection"]
+    image = cv2.imread(image_path)
+
+    if image is None:
+        raise ValueError("Unable to load image.")
+
+    height, width = image.shape[:2]
+
+    vertical = np.array(result["vertical_projection"])
+
+    nonzero_columns = np.flatnonzero(vertical > 0)
+
+    if len(nonzero_columns) == 0:
+        print("No foreground content detected.")
+        return
+
+    x_start = int(nonzero_columns[0])
+    x_end = int(nonzero_columns[-1])
+
+    # Existing low-density detection logic
+    content_projection = vertical[x_start:x_end + 1]
+
+    positive_values = content_projection[
+        content_projection > 0
+    ]
+
+    threshold = np.percentile(positive_values, 10)
+
+    low_density_mask = content_projection <= threshold
+
+    ranges = find_ranges(low_density_mask)
+
+    print("\n========== VISUALIZATION ==========")
+
+    # Draw outer content boundary
+    cv2.rectangle(
+        image,
+        (x_start, 20),
+        (x_end, height - 20),
+        (255, 0, 0),
+        3
+    )
+
+    # Draw low-density regions
+    for index, (start, end) in enumerate(ranges, start=1):
+
+        actual_start = x_start + start
+        actual_end = x_start + end
+
+        center_x = (actual_start + actual_end) // 2
+
+        cv2.line(
+            image,
+            (center_x, 0),
+            (center_x, height),
+            (0, 0, 255),
+            2
         )
 
-        horizontal = np.array(
-            result["horizontal_projection"]
+        label = f"GAP {index}: {actual_start}-{actual_end}"
+
+        cv2.putText(
+            image,
+            label,
+            (max(5, actual_start - 40), 70 + index * 30),
+            cv2.FONT_HERSHEY_SIMPLEX,
+            0.55,
+            (0, 0, 255),
+            2,
+            cv2.LINE_AA
         )
 
-        # Find actual content boundaries.
-        nonzero_columns = np.flatnonzero(vertical > 0)
-        nonzero_rows = np.flatnonzero(horizontal > 0)
+    # Mark the page center as a reference only
+    center_x = width // 2
 
-        if len(nonzero_columns) == 0:
-            print("No foreground content detected.")
-            return
+    cv2.line(
+        image,
+        (center_x, 0),
+        (center_x, height),
+        (0, 255, 255),
+        2
+    )
 
-        x_start = int(nonzero_columns[0])
-        x_end = int(nonzero_columns[-1])
+    cv2.putText(
+        image,
+        "PAGE CENTER",
+        (center_x + 5, height - 35),
+        cv2.FONT_HERSHEY_SIMPLEX,
+        0.7,
+        (0, 150, 150),
+        2
+    )
 
-        y_start = int(nonzero_rows[0])
-        y_end = int(nonzero_rows[-1])
+    # Display the result
+    display_width = 1200
 
-        # Ignore outer margins for this diagnostic.
-        content_projection = vertical[x_start:x_end + 1]
+    scale = display_width / width
 
-        # Identify unusually low-density columns.
-        # This is exploratory, not a final spread classifier.
-        positive_values = content_projection[
-            content_projection > 0
-        ]
+    display_height = int(height * scale)
 
-        threshold = np.percentile(
-            positive_values, 10
+    resized = cv2.resize(
+        image,
+        (display_width, display_height)
+    )
+
+    cv2.imshow(
+        "OpenCV Layout Detection - Red: Low Density, Blue: Content Boundary",
+        resized
+    )
+
+    output_path = "layout_detection_debug.png"
+
+    cv2.imwrite(output_path, image)
+
+    print("Image width:", width)
+    print("Image height:", height)
+    print("Page center X:", center_x)
+    print("Low-density regions:", len(ranges))
+    print("Saved visualization:", output_path)
+
+    for index, (start, end) in enumerate(ranges, start=1):
+
+        print(
+            f"GAP {index}: "
+            f"X={x_start + start} to {x_start + end}"
         )
 
-        low_density_mask = (
-            content_projection <= threshold
-        )
+    print("\nPress any key to close the OpenCV window.")
 
-        ranges = find_ranges(low_density_mask)
-
-        print("\n========== CONTENT BOUNDARIES ==========")
-
-        print(f"Content starts at X: {x_start}")
-        print(f"Content ends at X: {x_end}")
-        print(f"Content starts at Y: {y_start}")
-        print(f"Content ends at Y: {y_end}")
-
-        print("\n========== VERTICAL PROJECTION ==========")
-
-        print(f"Minimum: {vertical.min()}")
-        print(f"Maximum: {vertical.max()}")
-        print(f"Mean: {vertical.mean():.2f}")
-
-        print("\n========== HORIZONTAL PROJECTION ==========")
-
-        print(f"Minimum: {horizontal.min()}")
-        print(f"Maximum: {horizontal.max()}")
-        print(f"Mean: {horizontal.mean():.2f}")
-
-        print("\n========== LOW-DENSITY REGIONS ==========")
-
-        for start, end in ranges:
-            actual_start = x_start + start
-            actual_end = x_start + end
-
-            print(
-                f"X: {actual_start} to {actual_end}, "
-                f"width: {actual_end - actual_start + 1} pixels"
-            )
-
-    except Exception as error:
-        print(f"ANALYSIS FAILED: {error}")
+    cv2.waitKey(0)
+    cv2.destroyAllWindows()
 
 
 if __name__ == "__main__":

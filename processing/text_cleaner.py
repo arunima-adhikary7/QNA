@@ -40,7 +40,7 @@ def remove_control_characters(text):
     Preserve:
     - Newlines
     - Tabs
-    - Form feeds (page-related separators)
+    - Form feeds
     """
 
     preserved = {"\n", "\t", "\f"}
@@ -61,14 +61,10 @@ def normalize_whitespace(text):
     """
     Normalize whitespace without collapsing meaningful
     horizontal spacing or paragraph boundaries.
-
-    Original text remains available separately.
     """
 
-    # Normalize non-breaking spaces.
     text = text.replace("\u00a0", " ")
 
-    # Remove spaces at line boundaries, not internal spacing.
     lines = text.split("\n")
 
     cleaned_lines = [
@@ -78,7 +74,6 @@ def normalize_whitespace(text):
 
     text = "\n".join(cleaned_lines)
 
-    # Limit excessive blank lines.
     text = re.sub(r"\n{4,}", "\n\n\n", text)
 
     return text.strip()
@@ -157,7 +152,52 @@ def clean_page_text(original_text):
 
 
 # ---------------------------------------------------------
-# 7. DOCUMENT CLEANING
+# 7. CLEAN PAGE RECORD
+# ---------------------------------------------------------
+
+def clean_page_record(page, index, page_type):
+
+    if not isinstance(page, dict):
+        return None
+
+    original_text = collect_text(page)
+
+    cleaning_result = clean_page_text(original_text)
+
+    cleaned_page = dict(page)
+
+    # Preserve source metadata and add cleaning results.
+    cleaned_page.update(cleaning_result)
+
+    if page_type == "logical":
+
+        cleaned_page.setdefault(
+            "logical_page_number",
+            None
+        )
+
+        cleaned_page.setdefault(
+            "physical_page_number",
+            None
+        )
+
+        cleaned_page.setdefault(
+            "side",
+            None
+        )
+
+    else:
+
+        cleaned_page.setdefault(
+            "physical_page_number",
+            page.get("page_number", index)
+        )
+
+    return cleaned_page
+
+
+# ---------------------------------------------------------
+# 8. DOCUMENT CLEANING
 # ---------------------------------------------------------
 
 def clean_document(raw_data):
@@ -167,33 +207,66 @@ def clean_document(raw_data):
             "Raw JSON must contain a dictionary."
         )
 
-    raw_pages = raw_data.get("pages")
+    raw_pages = raw_data.get("pages", [])
+
+    raw_logical_pages = raw_data.get(
+        "logical_pages",
+        []
+    )
 
     if not isinstance(raw_pages, list):
         raise ValueError(
-            "Raw JSON does not contain a valid pages list."
+            "Raw JSON pages must be a list."
         )
+
+    if not isinstance(raw_logical_pages, list):
+        raw_logical_pages = []
+
+    if not raw_pages and not raw_logical_pages:
+        raise ValueError(
+            "Raw JSON contains neither physical nor logical pages."
+        )
+
+    # -----------------------------------------------------
+    # Clean physical pages
+    # -----------------------------------------------------
 
     cleaned_pages = []
 
     for index, page in enumerate(raw_pages, start=1):
 
-        if not isinstance(page, dict):
-            continue
-
-        page_number = page.get(
-            "physical_page_number",
-            page.get("page_number", index),
+        cleaned_page = clean_page_record(
+            page,
+            index,
+            "physical"
         )
 
-        original_text = collect_text(page)
+        if cleaned_page is not None:
+            cleaned_pages.append(cleaned_page)
 
-        cleaning_result = clean_page_text(original_text)
+    # -----------------------------------------------------
+    # Clean logical pages independently
+    # -----------------------------------------------------
 
-        cleaned_pages.append({
-            "physical_page_number": page_number,
-            **cleaning_result,
-        })
+    cleaned_logical_pages = []
+
+    for index, page in enumerate(
+        raw_logical_pages,
+        start=1
+    ):
+
+        cleaned_page = clean_page_record(
+            page,
+            index,
+            "logical"
+        )
+
+        if cleaned_page is not None:
+            cleaned_logical_pages.append(cleaned_page)
+
+    # -----------------------------------------------------
+    # Build physical-page text
+    # -----------------------------------------------------
 
     full_cleaned_text = "\n\n".join(
         page["cleaned_text"]
@@ -201,10 +274,50 @@ def clean_document(raw_data):
         if page["cleaned_text"]
     )
 
+    # -----------------------------------------------------
+    # Build logical-page text
+    # -----------------------------------------------------
+
+    full_logical_cleaned_text = "\n\n".join(
+        page["cleaned_text"]
+        for page in cleaned_logical_pages
+        if page["cleaned_text"]
+    )
+
+    # -----------------------------------------------------
+    # Calculate statistics
+    # -----------------------------------------------------
+
+    total_original_characters = sum(
+        page["original_characters"]
+        for page in cleaned_pages
+    )
+
+    total_cleaned_characters = sum(
+        page["cleaned_characters"]
+        for page in cleaned_pages
+    )
+
+    total_logical_original_characters = sum(
+        page["original_characters"]
+        for page in cleaned_logical_pages
+    )
+
+    total_logical_cleaned_characters = sum(
+        page["cleaned_characters"]
+        for page in cleaned_logical_pages
+    )
+
     return {
+
         "document": raw_data.get(
             "filename",
-            "unknown.pdf",
+            "unknown.pdf"
+        ),
+
+        "filename": raw_data.get(
+            "filename",
+            "unknown.pdf"
         ),
 
         "processing_stage": "text_cleaning",
@@ -215,24 +328,41 @@ def clean_document(raw_data):
 
         "total_pages": len(cleaned_pages),
 
-        "total_original_characters": sum(
-            page["original_characters"]
-            for page in cleaned_pages
+        "total_logical_pages": len(
+            cleaned_logical_pages
         ),
 
-        "total_cleaned_characters": sum(
-            page["cleaned_characters"]
-            for page in cleaned_pages
+        "total_original_characters": (
+            total_original_characters
         ),
 
+        "total_cleaned_characters": (
+            total_cleaned_characters
+        ),
+
+        "total_logical_original_characters": (
+            total_logical_original_characters
+        ),
+
+        "total_logical_cleaned_characters": (
+            total_logical_cleaned_characters
+        ),
+
+        # Preserve both representations.
         "pages": cleaned_pages,
 
+        "logical_pages": cleaned_logical_pages,
+
         "full_cleaned_text": full_cleaned_text,
+
+        "full_logical_cleaned_text": (
+            full_logical_cleaned_text
+        ),
     }
 
 
 # ---------------------------------------------------------
-# 8. JSON FILE PROCESSING
+# 9. JSON FILE PROCESSING
 # ---------------------------------------------------------
 
 def clean_json_file(input_path, output_path=None):
@@ -262,7 +392,7 @@ def clean_json_file(input_path, output_path=None):
 
     with input_path.open(
         "r",
-        encoding="utf-8",
+        encoding="utf-8"
     ) as file:
 
         raw_data = json.load(file)
@@ -271,26 +401,32 @@ def clean_json_file(input_path, output_path=None):
 
     output_path.parent.mkdir(
         parents=True,
-        exist_ok=True,
+        exist_ok=True
     )
 
     with output_path.open(
         "w",
-        encoding="utf-8",
+        encoding="utf-8"
     ) as file:
 
         json.dump(
             cleaned_data,
             file,
             ensure_ascii=False,
-            indent=4,
+            indent=4
         )
 
     return {
+
         "input_file": str(input_path),
+
         "output_file": str(output_path),
 
         "total_pages": cleaned_data["total_pages"],
+
+        "total_logical_pages": (
+            cleaned_data["total_logical_pages"]
+        ),
 
         "original_characters": (
             cleaned_data["total_original_characters"]
@@ -300,5 +436,5 @@ def clean_json_file(input_path, output_path=None):
             cleaned_data["total_cleaned_characters"]
         ),
 
-        "status": "completed",
+        "status": "completed"
     }
