@@ -25,6 +25,9 @@ from processing.retrieval import semantic_search
 from processing.ollama_generator import generate_answer
 
 
+from fastapi.middleware.cors import CORSMiddleware
+
+
 app = FastAPI(
     title="PDF Extraction and RAG Engine",
     description=(
@@ -34,6 +37,14 @@ app = FastAPI(
         "using Ollama."
     ),
     version="3.0.0",
+)
+
+app.add_middleware(
+    CORSMiddleware,
+    allow_origins=["http://localhost:5173"],
+    allow_credentials=True,
+    allow_methods=["*"],
+    allow_headers=["*"],
 )
 
 

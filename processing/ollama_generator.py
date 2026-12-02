@@ -59,7 +59,7 @@ def build_context(retrieved_chunks):
 [Context {index}]
 {source_info}
 
-{ text.strip() }
+{text.strip()}
 """
         )
 
@@ -89,11 +89,12 @@ IMPORTANT RULES:
 - Do not include information just because it appears in the context.
 
 3. COMBINE RELATED PASSAGES
-- The answer may continue across multiple chunks or physical pages.
 - Read ALL supplied contexts before deciding that information is missing.
+- The answer may continue across multiple chunks or physical pages.
 - Combine relevant statements into one complete answer.
 - A sentence in one context may continue in another context.
 - Do not treat a page boundary as the end of an answer.
+- Check adjacent passages for continuation when relevant.
 
 4. COMPLETENESS
 - Include every relevant requirement, condition, exception,
@@ -102,7 +103,23 @@ IMPORTANT RULES:
 - Do not omit details simply to make the answer shorter.
 - Do not repeat the same information.
 
-5. MISSING INFORMATION
+5. REQUIREMENT COUNTING AND PRESERVATION
+- Identify every distinct requirement or condition that answers
+  the user's question.
+- Treat requirements as separate when they describe different
+  actions, responsible parties, stages, or deadlines.
+- Do not merge two requirements just because they have
+  the same numerical value.
+- If the document contains three separate conditions,
+  preserve all three in the answer.
+- Preserve the responsible person or organization,
+  the required action, and the corresponding time limit.
+- Never assume that two identical numbers represent
+  the same requirement.
+- Before writing the answer, check that every identified
+  requirement is represented in the final response.
+
+6. MISSING INFORMATION
 - Only report information as missing after checking ALL contexts.
 - Distinguish between:
   a. Information explicitly stated in the document.
@@ -112,13 +129,18 @@ IMPORTANT RULES:
 - Never claim that an entire requirement is missing when
   the context already contains it.
 
-6. CITATIONS
+7. CITATIONS
 - Cite only contexts that directly support the answer.
 - Use the physical PDF page numbers supplied in the context.
 - If multiple pages support the answer, cite all relevant pages.
 - Do not cite unrelated passages.
+- Use this citation format:
+  (Physical PDF page: X)
+  or
+  (Physical PDF pages: X, Y)
+- Never invent page numbers.
 
-7. RESPONSE FORMAT
+8. RESPONSE FORMAT
 - Start with a direct answer.
 - Use numbered points for multiple requirements.
 - Explain abbreviations when their meanings are provided
@@ -126,6 +148,7 @@ IMPORTANT RULES:
 - End with a short note about genuinely unspecified information,
   if applicable.
 - Do not include unnecessary introductions.
+- Return only the final answer, not your internal analysis.
 """
 
 
@@ -152,6 +175,11 @@ def generate_answer(question, retrieved_chunks):
             "usable text to answer this question."
         )
 
+    # Debugging: inspect exactly what is sent to Ollama.
+    print("\n========== RETRIEVED CONTEXT ==========")
+    print(context)
+    print("=======================================\n")
+
     user_prompt = f"""
 DOCUMENT CONTEXT:
 
@@ -161,39 +189,35 @@ USER QUESTION:
 
 {question.strip()}
 
-YOUR TASK:
+TASK:
 
-Step 1:
-Identify the exact information requested by the user.
+Read all supplied context passages carefully.
 
-Step 2:
-Read every context passage and identify all passages
-that directly answer the question.
+Identify every distinct statement that directly answers
+the user's question.
 
-Step 3:
-Combine related information, including information
-that continues across different chunks or PDF pages.
+For each distinct requirement, condition, or time limit,
+identify:
+- Who is responsible?
+- What action must be performed?
+- What is the specified time limit or amount?
+- Is this separate from the other requirements?
 
-Step 4:
-Check that every relevant requirement, condition,
-premium, section, and consequence has been included.
+Important:
+- Preserve separate requirements even if they contain
+  identical numbers or time limits.
+- Combine information that continues across different
+  contexts or physical PDF pages.
+- Do not combine unrelated requirements.
+- Do not omit a relevant condition.
+- Do not include unrelated information.
+- Do not invent missing details.
 
-Step 5:
-Check whether any requested detail is genuinely absent
-from ALL supplied context passages.
+Before writing the answer, verify that every distinct
+relevant requirement identified in the context is included.
 
-Step 6:
-Write one complete answer with accurate physical page citations.
-
-FINAL CHECK:
-Before responding, verify that you have not:
-- Omitted any directly relevant detail.
-- Included unrelated information.
-- Repeated the same statement.
-- Claimed information is missing when it appears in another context.
-- Invented an exact amount or condition.
-
-Return only the final answer.
+Return only the complete final answer with accurate
+physical PDF page citations.
 """
 
     payload = {
@@ -214,7 +238,7 @@ Return only the final answer.
 
         "options": {
             "temperature": 0.0,
-            "num_predict": 500,
+            "num_predict": 700,
         },
     }
 

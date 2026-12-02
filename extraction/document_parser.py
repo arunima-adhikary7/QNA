@@ -81,7 +81,8 @@ def calculate_word_statistics(words):
 # WORD EXTRACTION
 # ============================================================
 
-def extract_words(page, clip=None):
+def extract_words(page, clip=None):#if clip=None it extracts the whole pdf 
+    #if clip contains a regtangle it extracts only the word inside the pdf
     extracted_words = []
 
     raw_words = page.get_text(
@@ -89,6 +90,7 @@ def extract_words(page, clip=None):
         clip=clip,
         sort=True
     )
+    #sort=True means that pumupdf sort the extracted text in left to right and top to bottom order
 
     for index, word in enumerate(raw_words):
         if len(word) < 8:
