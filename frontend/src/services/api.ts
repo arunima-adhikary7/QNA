@@ -6,11 +6,19 @@ const api = axios.create({
   timeout: 120000,
 });
 
+// =====================================================
+// TYPES
+// =====================================================
+
 export type ApiResponse = Record<string, unknown>;
+
+export type AnswerMode = "llm" | "rule_based";
 
 export type AskResponse = {
   question: string;
   answer: string;
+  answer_mode?: AnswerMode;
+  engine?: string;
   retrieved_chunks_count?: number;
   sources?: Array<Record<string, unknown>>;
   cache_hit?: boolean;
@@ -50,8 +58,12 @@ function unwrapConversation(data: unknown): Conversation {
     ? raw.messages
     : [];
 
-  const messages: ChatMessage[] = rawMessages
-    .map((item) => {
+  const messages: ChatMessage[] = rawMessages.reduce<ChatMessage[]>(
+    (result, item) => {
+      if (!item || typeof item !== "object") {
+        return result;
+      }
+
       const message = item as Record<string, unknown>;
 
       const role =
@@ -66,22 +78,29 @@ function unwrapConversation(data: unknown): Conversation {
             ? message.message
             : "";
 
-      if (!role || !content) return null;
+      if (!role || !content.trim()) {
+        return result;
+      }
 
-      return {
+      result.push({
         id:
           typeof message.id === "string"
             ? message.id
             : undefined,
+
         role,
         content,
+
         created_at:
           typeof message.created_at === "string"
             ? message.created_at
             : undefined,
-      };
-    })
-    .filter((message): message is ChatMessage => message !== null);
+      });
+
+      return result;
+    },
+    []
+  );
 
   return {
     id,
@@ -146,12 +165,13 @@ export async function vectorize(): Promise<ApiResponse> {
 }
 
 // =====================================================
-// ASK QUESTION
+// ASK QUESTION - LLM / RULE-BASED
 // =====================================================
 
 export async function askQuestion(
   question: string,
-  conversationId: string
+  conversationId: string,
+  answerMode: AnswerMode = "llm"
 ): Promise<AskResponse> {
   const cleanedQuestion = question.trim();
 
@@ -167,7 +187,10 @@ export async function askQuestion(
     question: cleanedQuestion,
     top_k: 5,
     conversation_id: conversationId,
+    answer_mode: answerMode,
   };
+
+  console.log("ASK REQUEST:", payload);
 
   const response = await api.post<AskResponse>(
     "/ask",

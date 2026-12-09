@@ -21,6 +21,8 @@ import {
   Upload,
   User,
   X,
+  Brain,
+  Settings2,
 } from "lucide-react";
 
 import {
@@ -31,6 +33,7 @@ import {
   getConversation,
   getConversations,
   vectorize,
+  type AnswerMode,
   type ChatMessage,
   type Conversation,
 } from "./services/api";
@@ -39,10 +42,7 @@ export default function App() {
   const fileInputRef = useRef<HTMLInputElement>(null);
   const messagesEndRef = useRef<HTMLDivElement>(null);
 
-  // Prevent duplicate initialization in React StrictMode.
   const initializationRef = useRef(false);
-
-  // Track the currently selected conversation and message changes.
   const activeIdRef = useRef("");
   const interactionVersionRef = useRef(0);
 
@@ -62,6 +62,9 @@ export default function App() {
   const [sidebarOpen, setSidebarOpen] = useState(false);
   const [search, setSearch] = useState("");
   const [deletingId, setDeletingId] = useState("");
+
+  // NEW: Answer engine selection
+  const [answerMode, setAnswerMode] = useState<AnswerMode>("llm");
 
   const setCurrentChat = (id: string) => {
     activeIdRef.current = id;
@@ -122,8 +125,6 @@ export default function App() {
 
         setConversations(recentChats);
 
-        // The user may already have started a new chat or asked
-        // a question while the conversation list was loading.
         if (interactionVersionRef.current !== startingVersion) {
           return;
         }
@@ -133,7 +134,6 @@ export default function App() {
 
           setCurrentChat(firstChat.id);
 
-          // Do not block the whole interface while loading messages.
           try {
             const detail = await getConversation(firstChat.id);
 
@@ -298,8 +298,6 @@ export default function App() {
     try {
       const conversation = await getConversation(conversationId);
 
-      // Ignore stale responses if the user has switched chats
-      // or submitted a question while this request was pending.
       if (
         interactionVersionRef.current === thisVersion &&
         activeIdRef.current === conversationId
@@ -362,7 +360,6 @@ export default function App() {
 
           setCurrentChat(nextChat.id);
           setMessages([]);
-
           setHistoryLoading(true);
 
           try {
@@ -398,7 +395,6 @@ export default function App() {
 
     const currentQuestion = question.trim();
 
-    // IMPORTANT: Do not block questions just because history is loading.
     if (!currentQuestion || chatLoading) return;
 
     try {
@@ -406,7 +402,6 @@ export default function App() {
 
       let conversationId = activeIdRef.current;
 
-      // Create a valid conversation if none is selected.
       if (!conversationId) {
         const newChat = await createConversation("New chat");
 
@@ -419,8 +414,6 @@ export default function App() {
         );
       }
 
-      // Increment version so an older history request cannot
-      // overwrite the messages created by this question.
       interactionVersionRef.current++;
 
       const requestVersion = interactionVersionRef.current;
@@ -435,13 +428,16 @@ export default function App() {
       setQuestion("");
       setChatLoading(true);
 
+      // NEW: Send selected answer mode to the backend
       const response = await askQuestion(
         currentQuestion,
-        conversationId
+        conversationId,
+        answerMode
       );
 
       console.log("QUESTION:", currentQuestion);
       console.log("CONVERSATION ID:", conversationId);
+      console.log("ANSWER MODE:", answerMode);
       console.log("BACKEND RESPONSE:", response);
 
       const answer = response.answer;
@@ -456,8 +452,6 @@ export default function App() {
         created_at: new Date().toISOString(),
       };
 
-      // Only update the visible messages if the user is
-      // still viewing the conversation where the question was sent.
       if (
         activeIdRef.current === conversationId &&
         interactionVersionRef.current === requestVersion
@@ -486,7 +480,6 @@ export default function App() {
         )
       );
 
-      // Refresh saved conversation data without blocking the answer.
       void getConversation(conversationId)
         .then((updated) => {
           setConversations((previous) =>
@@ -540,7 +533,10 @@ export default function App() {
             </p>
           </div>
 
-          <button onClick={() => setSidebarOpen(false)} className="ml-auto lg:hidden">
+          <button
+            onClick={() => setSidebarOpen(false)}
+            className="ml-auto lg:hidden"
+          >
             <X size={19} />
           </button>
         </div>
@@ -643,7 +639,10 @@ export default function App() {
 
       <main className="flex min-w-0 flex-1 flex-col">
         <header className="flex h-[75px] shrink-0 items-center gap-3 border-b bg-white px-5 sm:px-7">
-          <button onClick={() => setSidebarOpen(true)} className="text-slate-500 lg:hidden">
+          <button
+            onClick={() => setSidebarOpen(true)}
+            className="text-slate-500 lg:hidden"
+          >
             <Menu size={21} />
           </button>
 
@@ -786,16 +785,21 @@ export default function App() {
             {/* CHAT */}
 
             <section className="flex min-h-[480px] flex-col overflow-hidden rounded-2xl border bg-white shadow-sm">
-              <div className="flex items-center gap-3 border-b px-5 py-4">
+
+              {/* CHAT HEADER */}
+
+              <div className="flex flex-wrap items-center gap-3 border-b px-5 py-4">
                 <div className="rounded-xl bg-emerald-50 p-2.5 text-emerald-700">
                   <MessageSquare size={20} />
                 </div>
+
                 <div>
                   <h3 className="text-sm font-bold">Chat with your PDF</h3>
                   <p className="text-[11px] text-slate-400">
                     {messages.length} messages
                   </p>
                 </div>
+
                 <button
                   onClick={handleNewChat}
                   disabled={chatLoading}
@@ -806,16 +810,93 @@ export default function App() {
                 </button>
               </div>
 
+              {/* NEW: ANSWER ENGINE SELECTOR */}
+
+              <div className="border-b bg-white px-5 py-4">
+                <div className="flex flex-wrap items-center justify-between gap-3">
+                  <div className="flex items-center gap-2">
+                    <Settings2 size={17} className="text-slate-500" />
+                    <div>
+                      <p className="text-xs font-bold text-slate-800">
+                        Answer Engine
+                      </p>
+                      <p className="text-[10px] text-slate-400">
+                        Choose how your PDF answers are generated
+                      </p>
+                    </div>
+                  </div>
+
+                  <div className="flex rounded-xl border bg-slate-50 p-1">
+                    <button
+                      type="button"
+                      onClick={() => setAnswerMode("llm")}
+                      disabled={chatLoading}
+                      className={`flex items-center gap-2 rounded-lg px-4 py-2 text-xs font-semibold transition ${
+                        answerMode === "llm"
+                          ? "bg-emerald-600 text-white shadow-sm"
+                          : "text-slate-600 hover:bg-white"
+                      } disabled:cursor-not-allowed disabled:opacity-50`}
+                    >
+                      <Brain size={15} />
+                      LLM
+                    </button>
+
+                    <button
+                      type="button"
+                      onClick={() => setAnswerMode("rule_based")}
+                      disabled={chatLoading}
+                      className={`flex items-center gap-2 rounded-lg px-4 py-2 text-xs font-semibold transition ${
+                        answerMode === "rule_based"
+                          ? "bg-violet-600 text-white shadow-sm"
+                          : "text-slate-600 hover:bg-white"
+                      } disabled:cursor-not-allowed disabled:opacity-50`}
+                    >
+                      <Settings2 size={15} />
+                      Rule-Based
+                    </button>
+                  </div>
+                </div>
+
+                <div className="mt-3 flex items-start gap-2 rounded-lg bg-slate-50 px-3 py-2">
+                  {answerMode === "llm" ? (
+                    <>
+                      <Brain size={14} className="mt-0.5 shrink-0 text-emerald-600" />
+                      <p className="text-[10px] leading-5 text-slate-500">
+                        <span className="font-semibold text-emerald-700">
+                          LLM mode:
+                        </span>{" "}
+                        Uses Ollama to generate answers from retrieved PDF content.
+                      </p>
+                    </>
+                  ) : (
+                    <>
+                      <Settings2 size={14} className="mt-0.5 shrink-0 text-violet-600" />
+                      <p className="text-[10px] leading-5 text-slate-500">
+                        <span className="font-semibold text-violet-700">
+                          Rule-Based mode:
+                        </span>{" "}
+                        Uses Python matching and sentence extraction on retrieved PDF content. Ollama is not used.
+                      </p>
+                    </>
+                  )}
+                </div>
+              </div>
+
+              {/* CHAT MESSAGES */}
+
               <div className="flex-1 space-y-5 bg-[#fbfcfb] p-4 sm:p-6">
                 {messages.length === 0 && !chatLoading && (
                   <div className="flex min-h-[280px] flex-col items-center justify-center text-center">
                     <div className="mb-4 rounded-2xl bg-emerald-50 p-4 text-emerald-600">
                       <Sparkles size={28} />
                     </div>
+
                     <h3 className="text-sm font-bold">Where should we start?</h3>
+
                     <p className="mt-2 max-w-sm text-xs leading-6 text-slate-400">
                       Ask questions about your indexed PDF. Your answers will include source information when available.
                     </p>
+
                     <div className="mt-5 flex flex-wrap justify-center gap-2">
                       {[
                         "Summarize this document",
@@ -848,7 +929,11 @@ export default function App() {
                           : "bg-emerald-100 text-emerald-700"
                       }`}
                     >
-                      {message.role === "user" ? <User size={16} /> : <Bot size={17} />}
+                      {message.role === "user" ? (
+                        <User size={16} />
+                      ) : (
+                        <Bot size={17} />
+                      )}
                     </div>
 
                     <div
@@ -876,9 +961,12 @@ export default function App() {
                     <div className="flex h-9 w-9 items-center justify-center rounded-full bg-emerald-100 text-emerald-700">
                       <Bot size={17} />
                     </div>
+
                     <div className="flex items-center gap-2 rounded-xl border bg-white px-4 py-3 text-xs text-slate-500">
                       <Loader2 size={15} className="animate-spin text-emerald-600" />
-                      Searching your document...
+                      {answerMode === "llm"
+                        ? "Generating answer with Ollama..."
+                        : "Finding an answer using rule-based matching..."}
                     </div>
                   </div>
                 )}
@@ -886,7 +974,7 @@ export default function App() {
                 <div ref={messagesEndRef} />
               </div>
 
-              {/* INPUT IS NOT DISABLED BY HISTORY LOADING */}
+              {/* QUESTION INPUT */}
 
               <form
                 onSubmit={handleAsk}
@@ -930,6 +1018,8 @@ export default function App() {
                 </p>
               </form>
             </section>
+
+            {/* ERROR MESSAGE */}
 
             {error && (
               <div className="flex items-start gap-3 rounded-xl border border-red-100 bg-red-50 p-3 text-xs text-red-700">
