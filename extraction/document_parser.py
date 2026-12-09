@@ -19,6 +19,75 @@ CENTRAL_GUTTER_MAX_RATIO = 0.65
 MIN_WORDS_PER_SIDE = 10
 
 
+def reconstruct_region_text(page, clip=None):
+    """
+    Reconstruct text in geometric reading order.
+
+    Intended for an already isolated logical page/region.
+    Sorts blocks vertically, then lines vertically and horizontally.
+    """
+    data = page.get_text(
+        "dict",
+        clip=clip,
+        sort=False
+    )
+
+    ordered_blocks = []
+
+    for block in data.get("blocks", []):
+        if block.get("type") != 0:
+            continue
+
+        block_bbox = block.get("bbox", (0, 0, 0, 0))
+        block_lines = []
+
+        for line in block.get("lines", []):
+            spans = line.get("spans", [])
+
+            # Preserve spaces contained in span text.
+            line_text = "".join(
+                span.get("text", "")
+                for span in spans
+            ).strip()
+
+            if not line_text:
+                continue
+
+            bbox = line.get("bbox", (0, 0, 0, 0))
+
+            block_lines.append({
+                "text": line_text,
+                "bbox": bbox
+            })
+
+        if block_lines:
+            block_lines.sort(
+                key=lambda item: (
+                    round(item["bbox"][1], 1),
+                    item["bbox"][0]
+                )
+            )
+
+            ordered_blocks.append({
+                "bbox": block_bbox,
+                "lines": block_lines
+            })
+
+    ordered_blocks.sort(
+        key=lambda item: (
+            round(item["bbox"][1], 1),
+            item["bbox"][0]
+        )
+    )
+
+    output_lines = []
+
+    for block in ordered_blocks:
+        for line in block["lines"]:
+            output_lines.append(line["text"])
+
+    return "\n".join(output_lines)
+
 # ============================================================
 # GENERAL HELPERS
 # ============================================================
@@ -425,12 +494,12 @@ def create_layout_information(blocks, images, split_status):
 
 def detect_spread_gutter(page):
     """
-    Find a large blank vertical gap near the centre of the page.
+    Detect a central vertical gutter using horizontal word coverage
+    across multiple vertical bands.
 
     Returns:
         (gutter_left, gutter_right, split_x, evidence)
-
-    If a reliable central gap is not found, returns None.
+        or None when no reliable central gutter is found.
     """
 
     raw_words = page.get_text("words", sort=False)
@@ -438,82 +507,160 @@ def detect_spread_gutter(page):
     if len(raw_words) < MIN_WORDS_PER_SIDE * 2:
         return None
 
-    page_width = page.rect.width
-
-    intervals = []
-
-    for word in raw_words:
-        x0, _, x1, _, text = word[:5]
-
-        if not str(text).strip():
-            continue
-
-        intervals.append((float(x0), float(x1)))
-
-    intervals.sort(key=lambda item: item[0])
-
-    # Merge overlapping word intervals.
-    merged = []
-
-    for x0, x1 in intervals:
-        if not merged or x0 > merged[-1][1]:
-            merged.append([x0, x1])
-        else:
-            merged[-1][1] = max(merged[-1][1], x1)
-
-    candidates = []
+    page_rect = page.rect
+    page_width = page_rect.width
+    page_height = page_rect.height
 
     central_min = page_width * CENTRAL_GUTTER_MIN_RATIO
     central_max = page_width * CENTRAL_GUTTER_MAX_RATIO
 
-    for index in range(len(merged) - 1):
-        gap_left = merged[index][1]
-        gap_right = merged[index + 1][0]
-        gap_width = gap_right - gap_left
-        split_x = (gap_left + gap_right) / 2
+    # Divide the page into vertical bands.
+    band_count = 20
+    band_height = page_height / band_count
 
-        if gap_width < MIN_GUTTER_WIDTH:
+    valid_words = []
+
+    for word in raw_words:
+        if len(word) < 5:
             continue
 
-        if not central_min <= split_x <= central_max:
+        x0, y0, x1, y1, text = word[:5]
+
+        if not str(text).strip():
             continue
 
-        left_count = sum(
-            1 for word in raw_words
-            if (word[0] + word[2]) / 2 < split_x
+        valid_words.append({
+            "x0": float(x0),
+            "x1": float(x1),
+            "y0": float(y0),
+            "y1": float(y1),
+            "text": str(text)
+        })
+
+    if len(valid_words) < MIN_WORDS_PER_SIDE * 2:
+        return None
+
+    # Build horizontal coverage for each vertical band.
+    band_intervals = [[] for _ in range(band_count)]
+
+    for word in valid_words:
+        center_y = (word["y0"] + word["y1"]) / 2
+
+        band_index = int(center_y / band_height)
+        band_index = max(0, min(band_count - 1, band_index))
+
+        band_intervals[band_index].append(
+            (word["x0"], word["x1"])
         )
 
-        right_count = sum(
-            1 for word in raw_words
-            if (word[0] + word[2]) / 2 >= split_x
-        )
+    # Merge horizontal intervals independently in each band.
+    band_gaps = []
 
-        if (
-            left_count >= MIN_WORDS_PER_SIDE
-            and right_count >= MIN_WORDS_PER_SIDE
-        ):
-            candidates.append({
-                "gutter_left": gap_left,
-                "gutter_right": gap_right,
-                "split_x": split_x,
-                "gap_width": gap_width,
-                "left_word_count": left_count,
-                "right_word_count": right_count
-            })
+    for intervals in band_intervals:
+        intervals.sort(key=lambda item: item[0])
+
+        merged = []
+
+        for x0, x1 in intervals:
+            if not merged or x0 > merged[-1][1]:
+                merged.append([x0, x1])
+            else:
+                merged[-1][1] = max(merged[-1][1], x1)
+
+        gaps = []
+
+        for index in range(len(merged) - 1):
+            gap_left = merged[index][1]
+            gap_right = merged[index + 1][0]
+
+            if gap_right - gap_left >= MIN_GUTTER_WIDTH:
+                gaps.append((gap_left, gap_right))
+
+        band_gaps.append(gaps)
+
+    # Generate candidate gaps from all vertical bands.
+    candidates = []
+
+    for gaps in band_gaps:
+        for gap_left, gap_right in gaps:
+            midpoint = (gap_left + gap_right) / 2
+
+            if central_min <= midpoint <= central_max:
+                candidates.append((gap_left, gap_right))
 
     if not candidates:
         return None
 
-    # Choose the widest qualifying central gap.
-    best = max(candidates, key=lambda item: item["gap_width"])
+    # Evaluate how consistently each candidate is empty
+    # across vertical bands.
+    evaluated = []
+
+    for gap_left, gap_right in candidates:
+        midpoint = (gap_left + gap_right) / 2
+
+        supporting_bands = 0
+
+        for gaps in band_gaps:
+            matched = any(
+                left <= midpoint <= right
+                and (right - left) >= MIN_GUTTER_WIDTH
+                for left, right in gaps
+            )
+
+            if matched:
+                supporting_bands += 1
+
+        evaluated.append({
+            "gutter_left": gap_left,
+            "gutter_right": gap_right,
+            "split_x": midpoint,
+            "gap_width": gap_right - gap_left,
+            "supporting_bands": supporting_bands
+        })
+
+    # Prefer wide gaps that persist across several bands.
+    best = max(
+        evaluated,
+        key=lambda item: (
+            item["supporting_bands"],
+            item["gap_width"]
+        )
+    )
+
+    if best["supporting_bands"] < 3:
+        return None
+
+    split_x = best["split_x"]
+
+    left_words = [
+        word for word in valid_words
+        if (word["x0"] + word["x1"]) / 2 < split_x
+    ]
+
+    right_words = [
+        word for word in valid_words
+        if (word["x0"] + word["x1"]) / 2 >= split_x
+    ]
+
+    if (
+        len(left_words) < MIN_WORDS_PER_SIDE
+        or len(right_words) < MIN_WORDS_PER_SIDE
+    ):
+        return None
+
+    evidence = {
+        **best,
+        "left_word_count": len(left_words),
+        "right_word_count": len(right_words),
+        "supporting_bands": best["supporting_bands"]
+    }
 
     return (
         best["gutter_left"],
         best["gutter_right"],
-        best["split_x"],
-        best
+        split_x,
+        evidence
     )
-
 
 # ============================================================
 # LOGICAL PAGE NUMBER FROM FOOTER
@@ -572,12 +719,7 @@ def extract_region(
     clip,
     split_status
 ):
-    page_text = page.get_text(
-        "text",
-        clip=clip,
-        sort=True
-    )
-
+    page_text = reconstruct_region_text(page, clip)
     words = extract_words(page, clip)
     blocks = extract_blocks(page, clip)
     tables, table_warnings = extract_tables(page, clip)
@@ -731,75 +873,80 @@ def extract_page(page):
 
 def extract_logical_pages(page):
     """
-    Split a two-page spread into left and right logical pages.
-
-    If a central gutter cannot be detected confidently,
-    preserve the page as one unsplit logical region.
+    Extract a physical PDF page as separate logical regions
+    when a central gutter is detected.
     """
 
     physical_page_number = page.number + 1
+
     gutter = detect_spread_gutter(page)
 
     if gutter is None:
-        full_clip = pymupdf.Rect(page.rect)
+        logger.warning(
+            "No central gutter detected on physical page %s",
+            physical_page_number
+        )
 
         return [
             extract_region(
                 page=page,
                 physical_page_number=physical_page_number,
                 side="single",
-                clip=full_clip,
+                clip=pymupdf.Rect(page.rect),
                 split_status="not_split_no_confident_gutter"
             )
         ]
 
     gutter_left, gutter_right, split_x, evidence = gutter
 
+    page_rect = page.rect
+
     left_clip = pymupdf.Rect(
-        page.rect.x0,
-        page.rect.y0,
+        page_rect.x0,
+        page_rect.y0,
         split_x,
-        page.rect.y1
+        page_rect.y1
     )
 
     right_clip = pymupdf.Rect(
         split_x,
-        page.rect.y0,
-        page.rect.x1,
-        page.rect.y1
+        page_rect.y0,
+        page_rect.x1,
+        page_rect.y1
     )
 
     split_status = "split_by_detected_central_gutter"
 
     left_page = extract_region(
-        page,
-        physical_page_number,
-        "left",
-        left_clip,
-        split_status
+        page=page,
+        physical_page_number=physical_page_number,
+        side="left",
+        clip=left_clip,
+        split_status=split_status
     )
 
     right_page = extract_region(
-        page,
-        physical_page_number,
-        "right",
-        right_clip,
-        split_status
-        )
+        page=page,
+        physical_page_number=physical_page_number,
+        side="right",
+        clip=right_clip,
+        split_status=split_status
+    )
 
-    # Keep the detected gutter evidence with both regions.
-    for logical_page in (left_page, right_page):
-        logical_page["gutter_detection"] = {
-            "gutter_left": round(gutter_left, 2),
-            "gutter_right": round(gutter_right, 2),
-            "split_x": round(split_x, 2),
-            "gap_width": round(evidence["gap_width"], 2),
-            "left_word_count": evidence["left_word_count"],
-            "right_word_count": evidence["right_word_count"]
-        }
+    gutter_information = {
+        "gutter_left": round(gutter_left, 2),
+        "gutter_right": round(gutter_right, 2),
+        "split_x": round(split_x, 2),
+        "gap_width": round(evidence["gap_width"], 2),
+        "left_word_count": evidence["left_word_count"],
+        "right_word_count": evidence["right_word_count"],
+        "supporting_bands": evidence["supporting_bands"]
+    }
+
+    left_page["gutter_detection"] = gutter_information
+    right_page["gutter_detection"] = gutter_information
 
     return [left_page, right_page]
-
 
 # ============================================================
 # PAGE NUMBER VALIDATION

@@ -424,54 +424,47 @@ def detect_region_relationships(
     # HELPER: NORMALIZE BBOX
     # --------------------------------------------------------
 
-    def normalize_bbox(region):
+def normalize_bbox(bbox):
+    """
+    Accept either:
+    [x0, y0, x1, y1]
+    or:
+    {"x0": ..., "y0": ..., "x1": ..., "y1": ...}
+    """
+    if isinstance(bbox, dict):
+        values = [
+            bbox.get("x0"),
+            bbox.get("y0"),
+            bbox.get("x1"),
+            bbox.get("y1")
+        ]
+    elif isinstance(bbox, (list, tuple)) and len(bbox) == 4:
+        values = list(bbox)
+    else:
+        raise ValueError("Invalid bounding box format.")
 
-        bbox = region.get("bbox")
+    try:
+        x0, y0, x1, y1 = map(float, values)
+    except (TypeError, ValueError):
+        raise ValueError("Bounding box contains invalid coordinates.")
 
-        if bbox is None:
-            bbox = region.get("original_bbox")
+    return x0, y0, x1, y1
 
-        if isinstance(bbox, dict):
 
-            try:
-                x0 = float(bbox["x0"])
-                y0 = float(bbox["y0"])
-                x1 = float(bbox["x1"])
-                y1 = float(bbox["y1"])
+def crop_region(image, bbox, padding=3):
+    image_width, image_height = image.size
 
-            except (KeyError, TypeError, ValueError):
-                return None
+    x0, y0, x1, y1 = normalize_bbox(bbox)
 
-        elif isinstance(bbox, (list, tuple)) and len(bbox) >= 4:
+    x0 = max(0, int(x0) - padding)
+    y0 = max(0, int(y0) - padding)
+    x1 = min(image_width, int(x1) + padding)
+    y1 = min(image_height, int(y1) + padding)
 
-            try:
-                x0, y0, x1, y1 = map(
-                    float,
-                    bbox[:4]
-                )
+    if x1 <= x0 or y1 <= y0:
+        raise ValueError("Invalid region bounding box.")
 
-            except (TypeError, ValueError):
-                return None
-
-        else:
-            return None
-
-        if not all(
-            value == value
-            and abs(value) != float("inf")
-            for value in (x0, y0, x1, y1)
-        ):
-            return None
-
-        if x1 <= x0 or y1 <= y0:
-            return None
-
-        return {
-            "x0": x0,
-            "y0": y0,
-            "x1": x1,
-            "y1": y1
-        }
+    return image.crop((x0, y0, x1, y1)), (x0, y0)
 
     # --------------------------------------------------------
     # HELPER: AREA

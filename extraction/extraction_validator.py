@@ -423,8 +423,10 @@ def validate_page(page):
     warnings.extend(image_report["warnings"])
 
     return {
-        "page_number": page.get("page_number"),
-
+"page_number": page.get(
+    "physical_page_number",
+    page.get("page_number")
+),
         "text_validation": text_report,
 
         "word_validation": word_report,

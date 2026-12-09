@@ -80,7 +80,10 @@ def extract_region_with_ocr(
     Extract text from one detected region using existing OCR.
     """
 
-    bbox = region["bbox"]
+    bbox = region.get("bbox", region.get("region_bbox"))
+
+    if bbox is None:
+      raise ValueError("Region does not contain a bounding box.")
 
     cropped_image, crop_origin = crop_region(
         image,

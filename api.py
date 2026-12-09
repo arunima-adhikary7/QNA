@@ -390,18 +390,17 @@ def get_page_text(page_data):
 
     return ""
 
-
 def format_page_wise_result(extraction_result):
+    """
+    Format physical pages and logical pages separately.
+    Preserve the existing physical-page response format.
+    """
 
+    # Physical pages
     parser_pages = extraction_result.get("pages", [])
-
     formatted_pages = []
 
-    for index, page_data in enumerate(
-        parser_pages,
-        start=1,
-    ):
-
+    for index, page_data in enumerate(parser_pages, start=1):
         if not isinstance(page_data, dict):
             continue
 
@@ -415,8 +414,32 @@ def format_page_wise_result(extraction_result):
             "text": get_page_text(page_data),
         })
 
-    return formatted_pages
+    # Logical pages (individual columns/regions)
+    parser_logical_pages = extraction_result.get("logical_pages", [])
+    formatted_logical_pages = []
 
+    for index, logical_data in enumerate(parser_logical_pages, start=1):
+        if not isinstance(logical_data, dict):
+            continue
+
+        formatted_logical_pages.append({
+            "logical_page_number": logical_data.get(
+                "logical_page_number", index
+            ),
+            "physical_page_number": logical_data.get(
+                "physical_page_number"
+            ),
+            "side": logical_data.get("side", "single"),
+            "text": get_page_text(logical_data),
+            "region_bbox": logical_data.get("region_bbox"),
+            "page_information": logical_data.get("page_information"),
+        })
+
+    return {
+        "pages": formatted_pages,
+        "logical_pages": formatted_logical_pages,
+        "statistics": extraction_result.get("statistics", {}),
+    }
 
 # =========================================================
 # SHARED PDF PROCESSING
@@ -627,22 +650,19 @@ async def extract_page_wise(
                     detail=str(error),
                 )
 
-            extraction_result = parse_pdf(
-                str(pdf_path),
-                page_numbers=selected_pages,
-            )
-
-            formatted_pages = format_page_wise_result(
-                extraction_result
-            )
+           
+            formatted_result = format_page_wise_result(extraction_result)
 
             response_data = {
-                "filename": filename,
-                "total_physical_pages": total_pages,
-                "selected_physical_pages": selected_pages,
-                "processed_page_count": len(formatted_pages),
-                "pages": formatted_pages,
+            "filename": filename,
+            "total_physical_pages": total_pages,
+            "selected_physical_pages": selected_pages,
+            "processed_page_count": len(formatted_result["pages"]),
+            "pages": formatted_result["pages"],
+            "logical_pages": formatted_result["logical_pages"],
+            "statistics": formatted_result["statistics"],
             }
+
 
             safe_name = get_safe_filename(filename)
 
