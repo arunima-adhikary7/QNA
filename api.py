@@ -3,8 +3,8 @@ import json
 import re
 import tempfile
 import traceback
-from time import perf_counter
 
+from time import perf_counter
 from pathlib import Path
 
 import pymupdf
@@ -18,17 +18,13 @@ from fastapi import (
 )
 
 from pydantic import BaseModel, Field
-
 from starlette.concurrency import run_in_threadpool
-
 from fastapi.middleware.cors import CORSMiddleware
 
 from extraction.document_parser import parse_pdf
 
 from processing.vector_store import run_vector_pipeline
-
 from processing.retrieval import semantic_search
-
 from processing.ollama_generator import generate_answer
 
 from processing.answer_cache import (
@@ -37,10 +33,18 @@ from processing.answer_cache import (
     clear_cache,
 )
 
+from processing.chat_store import (
+    list_conversations,
+    create_conversation,
+    get_conversation,
+    delete_conversation,
+    append_message,
+)
 
-# ---------------------------------------------------------
+
+# =========================================================
 # APPLICATION
-# ---------------------------------------------------------
+# =========================================================
 
 app = FastAPI(
     title="PDF Extraction and RAG Engine",
@@ -50,26 +54,29 @@ app = FastAPI(
         "perform semantic search and answer questions "
         "using Ollama."
     ),
-    version="3.1.0",
+    version="4.1.0",
 )
 
 
-# ---------------------------------------------------------
+# =========================================================
 # CORS
-# ---------------------------------------------------------
+# =========================================================
 
 app.add_middleware(
     CORSMiddleware,
-    allow_origins=["http://localhost:5173"],
+    allow_origins=[
+        "http://localhost:5173",
+        "http://127.0.0.1:5173",
+    ],
     allow_credentials=True,
     allow_methods=["*"],
     allow_headers=["*"],
 )
 
 
-# ---------------------------------------------------------
+# =========================================================
 # DIRECTORIES
-# ---------------------------------------------------------
+# =========================================================
 
 PROJECT_DIR = Path(__file__).resolve().parent
 
@@ -78,9 +85,9 @@ RAW_OUTPUT_DIR = PROJECT_DIR / "parsed_output" / "raw"
 CLEANED_INPUT_DIR = PROJECT_DIR / "parsed_output" / "cleaned"
 
 
-# ---------------------------------------------------------
-# QUESTION REQUEST MODEL
-# ---------------------------------------------------------
+# =========================================================
+# REQUEST MODELS
+# =========================================================
 
 class AskRequest(BaseModel):
 
@@ -96,29 +103,123 @@ class AskRequest(BaseModel):
         le=20,
     )
 
+    conversation_id: str | None = None
 
-# ---------------------------------------------------------
+
+class CreateConversationRequest(BaseModel):
+
+    title: str | None = Field(
+        default=None,
+        max_length=100,
+    )
+
+
+# =========================================================
 # HOME
-# ---------------------------------------------------------
+# =========================================================
 
 @app.get("/")
 def home():
 
     return {
         "message": "PDF Extraction and RAG Engine is running",
+        "version": "4.1.0",
         "docs": "/docs",
         "endpoints": {
             "full_pdf_text": "/extract/full",
             "page_wise_text": "/extract/page-wise",
             "vectorization": "/vectorize",
             "semantic_question_answering": "/ask",
+            "conversations": "/conversations",
         },
     }
 
 
-# ---------------------------------------------------------
+# =========================================================
+# CONVERSATION ENDPOINTS
+# =========================================================
+
+@app.get("/conversations")
+async def get_all_conversations():
+
+    conversations = await run_in_threadpool(
+        list_conversations
+    )
+
+    return {
+        "conversations": conversations,
+        "total": len(conversations),
+        "maximum_conversations": 7,
+    }
+
+
+@app.post("/conversations")
+async def create_new_conversation(
+    request: CreateConversationRequest | None = None,
+):
+
+    title = request.title if request else None
+
+    conversation = await run_in_threadpool(
+        create_conversation,
+        title,
+    )
+
+    return {
+        "message": "Conversation created successfully.",
+        "conversation": conversation,
+    }
+
+
+@app.get("/conversations/{conversation_id}")
+async def get_one_conversation(
+    conversation_id: str,
+):
+
+    conversation = await run_in_threadpool(
+        get_conversation,
+        conversation_id,
+    )
+
+    if conversation is None:
+
+        raise HTTPException(
+            status_code=404,
+            detail="Conversation not found.",
+        )
+
+    return {
+        "conversation": conversation,
+    }
+
+
+@app.delete("/conversations/{conversation_id}")
+async def remove_conversation(
+    conversation_id: str,
+):
+
+    deleted = await run_in_threadpool(
+        delete_conversation,
+        conversation_id,
+    )
+
+    if not deleted:
+
+        raise HTTPException(
+            status_code=404,
+            detail="Conversation not found.",
+        )
+
+    return {
+        "success": True,
+        "message": "Conversation deleted successfully.",
+        "conversation_id": conversation_id,
+    }
+
+
+# =========================================================
 # FILE NAMING AND JSON SAVING
-# ---------------------------------------------------------
+# =========================================================
 
 def get_safe_filename(filename):
 
@@ -157,9 +258,9 @@ def save_raw_json(data, output_filename):
     return output_path
 
 
-# ---------------------------------------------------------
+# =========================================================
 # PAGE NUMBER VALIDATION
-# ---------------------------------------------------------
+# =========================================================
 
 def parse_page_numbers(page_input, total_pages):
 
@@ -181,7 +282,9 @@ def parse_page_numbers(page_input, total_pages):
             values = part.split("-")
 
             if len(values) != 2:
-                raise ValueError(f"Invalid page range: {part}")
+                raise ValueError(
+                    f"Invalid page range: {part}"
+                )
 
             try:
 
@@ -242,9 +345,9 @@ def parse_page_numbers(page_input, total_pages):
     return list(dict.fromkeys(selected_pages))
 
 
-# ---------------------------------------------------------
+# =========================================================
 # TEXT EXTRACTION HELPERS
-# ---------------------------------------------------------
+# =========================================================
 
 def get_page_text(page_data):
 
@@ -315,11 +418,14 @@ def format_page_wise_result(extraction_result):
     return formatted_pages
 
 
-# ---------------------------------------------------------
+# =========================================================
 # SHARED PDF PROCESSING
-# ---------------------------------------------------------
+# =========================================================
 
-async def process_uploaded_pdf(file, page_numbers=None):
+async def process_uploaded_pdf(
+    file,
+    page_numbers=None,
+):
 
     filename = file.filename or ""
 
@@ -401,9 +507,9 @@ async def process_uploaded_pdf(file, page_numbers=None):
         await file.close()
 
 
-# ---------------------------------------------------------
+# =========================================================
 # ENDPOINT 1: FULL PDF TEXT
-# ---------------------------------------------------------
+# =========================================================
 
 @app.post("/extract/full")
 async def extract_full_pdf(
@@ -456,9 +562,9 @@ async def extract_full_pdf(
     return response_data
 
 
-# ---------------------------------------------------------
+# =========================================================
 # ENDPOINT 2: PAGE-WISE TEXT
-# ---------------------------------------------------------
+# =========================================================
 
 @app.post("/extract/page-wise")
 async def extract_page_wise(
@@ -570,9 +676,9 @@ async def extract_page_wise(
         await file.close()
 
 
-# ---------------------------------------------------------
+# =========================================================
 # ENDPOINT 3: CHUNKING + EMBEDDING + VECTOR STORAGE
-# ---------------------------------------------------------
+# =========================================================
 
 @app.post("/vectorize")
 async def vectorize_document():
@@ -610,8 +716,7 @@ async def vectorize_document():
             str(latest_file),
         )
 
-        # The indexed document may have changed.
-        # Old cached answers must not be reused.
+        # Clear old cached answers after re-indexing.
         await run_in_threadpool(clear_cache)
 
         return {
@@ -642,13 +747,48 @@ async def vectorize_document():
         )
 
 
-# ---------------------------------------------------------
-# ENDPOINT 4: SEMANTIC SEARCH + OLLAMA + CACHE
-# ---------------------------------------------------------
+# =========================================================
+# CHAT HISTORY: CONTEXT-AWARE RETRIEVAL
+# =========================================================
 
-# ---------------------------------------------------------
-# ENDPOINT 4: SEMANTIC SEARCH + OLLAMA + CACHE
-# ---------------------------------------------------------
+def build_retrieval_query(
+    question,
+    conversation_history,
+):
+
+    if not conversation_history:
+        return question
+
+    previous_questions = []
+
+    for message in reversed(conversation_history):
+
+        if message.get("role") != "user":
+            continue
+
+        content = str(
+            message.get("content", "")
+        ).strip()
+
+        if content:
+            previous_questions.append(content)
+
+        if len(previous_questions) >= 2:
+            break
+
+    previous_questions.reverse()
+
+    if not previous_questions:
+        return question
+
+    return "\n".join(
+        previous_questions + [question]
+    )
+
+
+# =========================================================
+# ENDPOINT 4: RETRIEVAL + OLLAMA + CHAT HISTORY
+# =========================================================
 
 @app.post("/ask")
 async def ask_question(request: AskRequest):
@@ -658,6 +798,7 @@ async def ask_question(request: AskRequest):
     question = request.question.strip()
 
     if not question:
+
         raise HTTPException(
             status_code=400,
             detail="Question cannot be empty.",
@@ -665,58 +806,114 @@ async def ask_question(request: AskRequest):
 
     timings = {}
 
+    conversation_id = request.conversation_id
+    conversation_history = []
+
     try:
 
-        # STEP 1: CACHE LOOKUP
+        # -------------------------------------------------
+        # STEP 1: LOAD CONVERSATION
+        # -------------------------------------------------
 
-        stage_start = perf_counter()
+        if conversation_id:
 
-        cached_response = await run_in_threadpool(
-            get_cached_response,
-            question,
-            request.top_k,
-        )
+            conversation = await run_in_threadpool(
+                get_conversation,
+                conversation_id,
+            )
 
-        timings["cache_lookup_ms"] = round(
-            (perf_counter() - stage_start) * 1000,
-            2,
-        )
+            if conversation is None:
+
+                raise HTTPException(
+                    status_code=404,
+                    detail="Conversation not found.",
+                )
+
+            conversation_history = conversation.get(
+                "messages",
+                [],
+            )
+
+        has_history = bool(conversation_history)
+
+        # -------------------------------------------------
+        # STEP 2: CACHE LOOKUP
+        # -------------------------------------------------
+
+        cached_response = None
+
+        if not has_history:
+
+            stage_start = perf_counter()
+
+            cached_response = await run_in_threadpool(
+                get_cached_response,
+                question,
+                request.top_k,
+            )
+
+            timings["cache_lookup_ms"] = round(
+                (perf_counter() - stage_start) * 1000,
+                2,
+            )
 
         if cached_response is not None:
 
             print("\n[ASK] CACHE HIT")
-            print("[ASK] Returning saved answer.")
-            print(
-                f"[ASK] Cache lookup: "
-                f"{timings['cache_lookup_ms']} ms"
-            )
+
+            response_data = {
+                **cached_response,
+                "cache_hit": True,
+                "conversation_id": conversation_id,
+            }
+
+            # Save the exchange in the selected chat.
+            if conversation_id:
+
+                await run_in_threadpool(
+                    append_message,
+                    conversation_id,
+                    "user",
+                    question,
+                )
+
+                await run_in_threadpool(
+                    append_message,
+                    conversation_id,
+                    "assistant",
+                    response_data.get("answer", ""),
+                )
 
             timings["total_ms"] = round(
                 (perf_counter() - total_start) * 1000,
                 2,
             )
 
-            print(
-                f"[ASK] Total time: "
-                f"{timings['total_ms']} ms"
-            )
+            response_data["timings"] = timings
 
-            return {
-                **cached_response,
-                "cache_hit": True,
-                "timings": timings,
-            }
+            return response_data
 
         print("\n[ASK] CACHE MISS")
-        print("[ASK] No saved answer. Starting retrieval.")
+        print("[ASK] Starting retrieval.")
 
-        # STEP 2: SEMANTIC REDIS RETRIEVAL
+        # -------------------------------------------------
+        # STEP 3: BUILD CONTEXT-AWARE RETRIEVAL QUERY
+        # -------------------------------------------------
+
+        retrieval_query = build_retrieval_query(
+            question,
+            conversation_history,
+        )
+
+        # -------------------------------------------------
+        # STEP 4: REDIS RETRIEVAL
+        # -------------------------------------------------
 
         stage_start = perf_counter()
 
         retrieved_chunks = await run_in_threadpool(
             semantic_search,
-            question,
+            retrieval_query,
             request.top_k,
         )
 
@@ -735,7 +932,9 @@ async def ask_question(request: AskRequest):
             f"{len(retrieved_chunks)}"
         )
 
-        # STEP 3: OLLAMA GENERATION
+        # -------------------------------------------------
+        # STEP 5: OLLAMA GENERATION
+        # -------------------------------------------------
 
         stage_start = perf_counter()
 
@@ -745,6 +944,7 @@ async def ask_question(request: AskRequest):
             generate_answer,
             question,
             retrieved_chunks,
+            conversation_history=conversation_history,
         )
 
         timings["ollama_generation_ms"] = round(
@@ -757,7 +957,9 @@ async def ask_question(request: AskRequest):
             f"{timings['ollama_generation_ms']} ms"
         )
 
-        # STEP 4: BUILD SOURCES
+        # -------------------------------------------------
+        # STEP 6: BUILD SOURCES
+        # -------------------------------------------------
 
         sources = []
 
@@ -772,7 +974,9 @@ async def ask_question(request: AskRequest):
                 "distance": chunk.get("distance"),
             })
 
-        # STEP 5: BUILD RESPONSE
+        # -------------------------------------------------
+        # STEP 7: BUILD RESPONSE
+        # -------------------------------------------------
 
         response_data = {
             "question": question,
@@ -780,18 +984,47 @@ async def ask_question(request: AskRequest):
             "retrieved_chunks_count": len(retrieved_chunks),
             "sources": sources,
             "cache_hit": False,
+            "conversation_id": conversation_id,
         }
 
-        # STEP 6: SAVE ANSWER IN CACHE
+        # -------------------------------------------------
+        # STEP 8: SAVE MESSAGES
+        # -------------------------------------------------
 
-        if retrieved_chunks:
+        if conversation_id:
+
+            await run_in_threadpool(
+                append_message,
+                conversation_id,
+                "user",
+                question,
+            )
+
+            await run_in_threadpool(
+                append_message,
+                conversation_id,
+                "assistant",
+                answer,
+            )
+
+        # -------------------------------------------------
+        # STEP 9: SAVE INDEPENDENT ANSWER IN CACHE
+        # -------------------------------------------------
+
+        if retrieved_chunks and not has_history:
 
             stage_start = perf_counter()
+
+            cache_payload = {
+                key: value
+                for key, value in response_data.items()
+                if key != "conversation_id"
+            }
 
             await run_in_threadpool(
                 save_cached_response,
                 question,
-                response_data,
+                cache_payload,
                 request.top_k,
             )
 
@@ -802,7 +1035,9 @@ async def ask_question(request: AskRequest):
 
             print("[ASK] Answer saved in SQLite cache.")
 
-        # STEP 7: TOTAL TIME
+        # -------------------------------------------------
+        # STEP 10: TOTAL TIME
+        # -------------------------------------------------
 
         timings["total_ms"] = round(
             (perf_counter() - total_start) * 1000,
@@ -819,6 +1054,10 @@ async def ask_question(request: AskRequest):
         print("=====================================\n")
 
         return response_data
+
+    except HTTPException:
+
+        raise
 
     except ValueError as error:
 

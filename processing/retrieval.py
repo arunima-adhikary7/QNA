@@ -1,6 +1,8 @@
 
+import hashlib
 import re
 import time
+
 import numpy as np
 
 from collections import defaultdict
@@ -21,18 +23,26 @@ from processing.embedding_model import encode_texts
 # CONFIGURATION
 # =========================================================
 
-DEFAULT_TOP_K = 5
+DEFAULT_TOP_K = 8
 
-# Retrieve more candidates than the number finally returned.
-SEMANTIC_MULTIPLIER = 4
-BM25_MULTIPLIER = 4
+SEMANTIC_MULTIPLIER = 8
+BM25_MULTIPLIER = 8
 
-MAX_CANDIDATES = 40
+MAX_CANDIDATES = 60
 
-# Reciprocal Rank Fusion constant.
 RRF_K = 60
 
 MIN_FUZZY_RATIO = 0.88
+
+COMPREHENSIVE_TOP_K = 10
+
+CHUNK_KEY_PREFIX = "pdf:chunk:"
+
+MAX_ADJACENT_CHUNKS = 1
+
+# Extra candidates are retained during reranking so that
+# answer-bearing chunks are not lost too early.
+MIN_RERANK_CANDIDATES = 20
 
 STOPWORDS = {
     "a", "an", "the", "is", "are", "was", "were",
@@ -43,7 +53,45 @@ STOPWORDS = {
     "i", "we", "you", "they", "it", "this", "that",
     "all", "give", "list", "show", "tell", "explain",
     "please", "me", "my", "your", "their",
+    "do", "does", "did", "will", "shall",
+    "from", "into", "about", "after", "before",
+    "if", "then", "than", "also", "any", "there",
+    "here", "have", "has", "had", "not",
 }
+
+COMPREHENSIVE_PHRASES = (
+    "full table",
+    "complete table",
+    "entire table",
+    "whole table",
+    "all rows",
+    "every row",
+    "all services",
+    "every service",
+    "all items",
+    "all categories",
+    "all entries",
+    "complete list",
+    "full list",
+    "entire list",
+    "all turnaround times",
+    "all turn around times",
+    "all tat",
+    "complete turnaround time",
+    "complete turn around time",
+    "all the details",
+    "all the information",
+    "everything in the table",
+    "all information in the table",
+)
+
+ANSWER_MARKER_PATTERN = re.compile(
+    r"(?im)^\s*(?:Ans(?:wer)?\.?\s*[:.]?\s*)"
+)
+
+QUESTION_MARKER_PATTERN = re.compile(
+    r"(?im)^\s*(?:Q(?:uestion)?\.?\s*[:.]?\s*)"
+)
 
 
 # =========================================================
@@ -51,26 +99,12 @@ STOPWORDS = {
 # =========================================================
 
 def normalize_text(text):
-    """
-    Convert text into a consistent format for comparison.
-    """
-
     text = str(text or "").casefold()
     text = re.sub(r"\s+", " ", text)
-
     return text.strip()
 
 
 def tokenize(text):
-    """
-    Extract words and numbers from text.
-
-    Examples:
-        "Policyholder servicing" -> ["policyholder", "servicing"]
-        "15 days"                -> ["15", "days"]
-        "non-claim related"      -> ["non-claim", "related"]
-    """
-
     normalized = normalize_text(text)
 
     return re.findall(
@@ -80,11 +114,6 @@ def tokenize(text):
 
 
 def meaningful_terms(text):
-    """
-    Remove common stopwords while retaining meaningful
-    words and numbers.
-    """
-
     return {
         token
         for token in tokenize(text)
@@ -93,17 +122,10 @@ def meaningful_terms(text):
 
 
 def ordered_meaningful_terms(text):
-    """
-    Like meaningful_terms(), but preserves the original
-    order and removes repeated terms.
-    """
-
     result = []
-
     seen = set()
 
     for token in tokenize(text):
-
         if token in STOPWORDS or len(token) <= 1:
             continue
 
@@ -115,23 +137,58 @@ def ordered_meaningful_terms(text):
 
 
 # =========================================================
+# COMPREHENSIVE QUERY DETECTION
+# =========================================================
+
+def is_comprehensive_query(query: str) -> bool:
+    query = normalize_text(query)
+
+    if not query:
+        return False
+
+    for phrase in COMPREHENSIVE_PHRASES:
+        if phrase in query:
+            return True
+
+    patterns = [
+        r"\bshow\s+me\s+all\b",
+        r"\blist\s+all\b",
+        r"\bprovide\s+all\b",
+        r"\bgive\s+me\s+all\b",
+        r"\binclude\s+every\s+row\b",
+        r"\binclude\s+all\s+rows\b",
+        r"\bcomplete\s+breakdown\b",
+    ]
+
+    return any(
+        re.search(pattern, query)
+        for pattern in patterns
+    )
+
+
+# =========================================================
 # QUERY EMBEDDING
 # =========================================================
 
 def create_query_embedding(query):
-    """
-    Generate an embedding for the user's question.
-
-    PDF chunk embeddings are already stored in Redis.
-    Only the incoming question needs a new embedding.
-    """
-
     embedding = encode_texts([query])[0]
 
-    return np.asarray(
+    embedding = np.asarray(
         embedding,
         dtype=np.float32,
     )
+
+    if embedding.ndim != 1:
+        raise ValueError(
+            "Query embedding must be a one-dimensional vector."
+        )
+
+    if not np.all(np.isfinite(embedding)):
+        raise ValueError(
+            "Query embedding contains invalid numeric values."
+        )
+
+    return embedding
 
 
 # =========================================================
@@ -139,13 +196,7 @@ def create_query_embedding(query):
 # =========================================================
 
 def decode_value(value):
-    """
-    Redis may return bytes or normal Python values.
-    Convert bytes into strings.
-    """
-
     if isinstance(value, bytes):
-
         return value.decode(
             "utf-8",
             errors="replace",
@@ -155,43 +206,35 @@ def decode_value(value):
 
 
 def safe_float(value):
-    """
-    Safely convert a value into float.
-    """
-
     value = decode_value(value)
 
     try:
         return float(value)
-
     except (ValueError, TypeError):
         return None
 
 
 def parse_number_list(value):
-    """
-    Convert a comma-separated Redis metadata field
-    into a list of integers.
-    """
-
     value = decode_value(value)
 
     if not value:
         return []
 
+    if isinstance(value, (list, tuple)):
+        items = value
+    else:
+        items = str(value).split(",")
+
     result = []
 
-    for item in str(value).split(","):
-
+    for item in items:
         try:
-            result.append(
-                int(item.strip())
-            )
-
+            number = int(float(item))
+            result.append(number)
         except (ValueError, TypeError):
             continue
 
-    return result
+    return list(dict.fromkeys(result))
 
 
 # =========================================================
@@ -205,25 +248,16 @@ def build_chunk(
     distance=None,
     bm25_score=None,
 ):
-    """
-    Convert Redis search results into a consistent
-    Python dictionary.
-    """
-
     metadata = metadata or {}
 
     def optional_int(field):
-
-        value = decode_value(
-            metadata.get(field)
-        )
+        value = decode_value(metadata.get(field))
 
         if value is None:
             return None
 
         try:
             return int(float(value))
-
         except (ValueError, TypeError):
             return None
 
@@ -231,15 +265,20 @@ def build_chunk(
         metadata.get("sides", "")
     )
 
-    sides = (
-        [
+    if isinstance(sides_value, (list, tuple)):
+        sides = [
+            str(item).strip()
+            for item in sides_value
+            if str(item).strip()
+        ]
+    elif sides_value:
+        sides = [
             item.strip()
             for item in str(sides_value).split(",")
             if item.strip()
         ]
-        if sides_value
-        else []
-    )
+    else:
+        sides = []
 
     return {
         "chunk_id": decode_value(chunk_id),
@@ -274,21 +313,22 @@ def build_chunk(
 
         "chunk_index": optional_int("chunk_index"),
 
+        "character_count": optional_int("character_count"),
+
         "distance": safe_float(distance),
 
         "bm25_score": safe_float(bm25_score),
 
         "matched_by_semantic": False,
-
         "matched_by_bm25": False,
-
         "matched_by_keyword": False,
-
         "matched_by_phrase": False,
-
         "matched_by_numeric": False,
-
         "matched_by_fuzzy": False,
+        "matched_by_adjacent": False,
+
+        "matched_by_faq": False,
+        "has_answer_marker": False,
 
         "match_score": 0.0,
     }
@@ -303,75 +343,26 @@ def redis_document_to_chunk(
     distance=None,
     bm25_score=None,
 ):
-    """
-    Convert a Redis Search document into our chunk format.
-    """
+    chunk_id = getattr(doc, "id", None)
 
-    chunk_id = getattr(
-        doc,
-        "id",
-        None,
-    )
-
-    document = getattr(
-        doc,
-        "text",
-        "",
-    )
+    document = getattr(doc, "text", "")
 
     metadata = {
-        "document_id": getattr(
-            doc,
-            "document_id",
-            None,
-        ),
-
-        "source_file": getattr(
-            doc,
-            "source_file",
-            None,
-        ),
-
+        "document_id": getattr(doc, "document_id", None),
+        "source_file": getattr(doc, "source_file", None),
         "physical_page_number": getattr(
-            doc,
-            "physical_page_number",
-            None,
+            doc, "physical_page_number", None
         ),
-
-        "page_numbers": getattr(
-            doc,
-            "page_numbers",
-            "",
-        ),
-
+        "page_numbers": getattr(doc, "page_numbers", ""),
         "logical_page_numbers": getattr(
-            doc,
-            "logical_page_numbers",
-            "",
+            doc, "logical_page_numbers", ""
         ),
-
-        "sides": getattr(
-            doc,
-            "sides",
-            "",
-        ),
-
-        "start_page": getattr(
-            doc,
-            "start_page",
-            None,
-        ),
-
-        "end_page": getattr(
-            doc,
-            "end_page",
-            None,
-        ),
-
-        "chunk_index": getattr(
-            doc,
-            "chunk_index",
-            None,
+        "sides": getattr(doc, "sides", ""),
+        "start_page": getattr(doc, "start_page", None),
+        "end_page": getattr(doc, "end_page", None),
+        "chunk_index": getattr(doc, "chunk_index", None),
+        "character_count": getattr(
+            doc, "character_count", None
         ),
     }
 
@@ -385,14 +376,394 @@ def redis_document_to_chunk(
 
 
 # =========================================================
+# FAQ STRUCTURE DETECTION
+# =========================================================
+
+def extract_faq_sections(text):
+    """
+    Extract question and answer sections from a chunk.
+
+    Some PDF layouts produce incomplete question lines.
+    Therefore, the entire text is also retained for
+    matching when a formal Q. marker is missing.
+    """
+
+    text = str(text or "")
+
+    sections = []
+
+    question_matches = list(
+        QUESTION_MARKER_PATTERN.finditer(text)
+    )
+
+    answer_matches = list(
+        ANSWER_MARKER_PATTERN.finditer(text)
+    )
+
+    for index, answer_match in enumerate(answer_matches):
+        previous_questions = [
+            match
+            for match in question_matches
+            if match.start() < answer_match.start()
+        ]
+
+        if previous_questions:
+            question_match = previous_questions[-1]
+
+            # Use the last question before this answer.
+            question_text = text[
+                question_match.start():answer_match.start()
+            ].strip()
+        else:
+            # PDF reading order may have removed the Q. marker.
+            # Keep the text immediately before the answer.
+            question_text = text[
+                max(0, answer_match.start() - 700):
+                answer_match.start()
+            ].strip()
+
+        next_answer = (
+            answer_matches[index + 1].start()
+            if index + 1 < len(answer_matches)
+            else len(text)
+        )
+
+        answer_text = text[
+            answer_match.start():next_answer
+        ].strip()
+
+        sections.append({
+            "question": question_text,
+            "answer": answer_text,
+        })
+
+    return sections
+
+
+def faq_match_score(query, text):
+    """
+    Score how closely a chunk's FAQ question and answer
+    relate to the user's query.
+
+    Question similarity receives more weight than general
+    document similarity.
+    """
+
+    query_terms = meaningful_terms(query)
+
+    if not query_terms:
+        return 0.0
+
+    sections = extract_faq_sections(text)
+
+    if not sections:
+        return 0.0
+
+    best_score = 0.0
+
+    for section in sections:
+        question = section["question"]
+        answer = section["answer"]
+
+        question_terms = meaningful_terms(question)
+        answer_terms = meaningful_terms(answer)
+
+        question_overlap = (
+            len(query_terms.intersection(question_terms))
+            / len(query_terms)
+        )
+
+        answer_overlap = (
+            len(query_terms.intersection(answer_terms))
+            / len(query_terms)
+        )
+
+        # The question is the strongest signal.
+        score = (
+            question_overlap * 0.75
+            + answer_overlap * 0.25
+        )
+
+        best_score = max(best_score, score)
+
+    return min(best_score, 1.0)
+
+
+def has_answer_marker(text):
+    return bool(
+        ANSWER_MARKER_PATTERN.search(
+            str(text or "")
+        )
+    )
+
+
+# =========================================================
+# TABLE-LIKE CHUNK DETECTION
+# =========================================================
+
+def is_table_like_chunk(text):
+    if not text:
+        return False
+
+    lines = [
+        line.strip()
+        for line in str(text).splitlines()
+        if line.strip()
+    ]
+
+    if len(lines) < 2:
+        return False
+
+    pipe_rows = sum(
+        1 for line in lines
+        if line.count("|") >= 2
+    )
+
+    if pipe_rows >= 2:
+        return True
+
+    tab_rows = sum(
+        1 for line in lines
+        if "\t" in line
+    )
+
+    if tab_rows >= 2:
+        return True
+
+    spaced_rows = sum(
+        1 for line in lines
+        if len(re.split(r"\s{2,}", line)) >= 2
+    )
+
+    return spaced_rows >= 3
+
+
+# =========================================================
+# REDIS DOCUMENT KEY HELPERS
+# =========================================================
+
+def get_document_key_prefix(document_id):
+    safe_document_id = hashlib.sha256(
+        str(document_id).encode("utf-8")
+    ).hexdigest()[:20]
+
+    return f"{CHUNK_KEY_PREFIX}{safe_document_id}:"
+
+
+def get_adjacent_chunk(
+    client,
+    document_id,
+    chunk_index,
+):
+    prefix = get_document_key_prefix(document_id)
+
+    chunk_id = f"{document_id}_{chunk_index}"
+
+    redis_key = prefix + chunk_id
+
+    metadata = client.hgetall(redis_key)
+
+    if not metadata:
+        return None
+
+    decoded = {
+        decode_value(field): decode_value(value)
+        for field, value in metadata.items()
+    }
+
+    text = decoded.get("text", "")
+
+    if not text or not str(text).strip():
+        return None
+
+    chunk = build_chunk(
+        chunk_id=redis_key,
+        document=text,
+        metadata=decoded,
+    )
+
+    chunk["matched_by_adjacent"] = True
+
+    return chunk
+
+
+# =========================================================
+# ADJACENT TABLE-CHUNK RETRIEVAL
+# =========================================================
+
+def include_table_continuations(chunks):
+    if not chunks:
+        return chunks
+
+    client = get_redis_client()
+
+    result = []
+    added_ids = set()
+
+    for chunk in chunks:
+        chunk_id = str(chunk.get("chunk_id"))
+
+        if chunk_id not in added_ids:
+            result.append(chunk)
+            added_ids.add(chunk_id)
+
+        if not is_table_like_chunk(
+            chunk.get("text", "")
+        ):
+            continue
+
+        document_id = chunk.get("document_id")
+        chunk_index = chunk.get("chunk_index")
+
+        if document_id is None or chunk_index is None:
+            continue
+
+        try:
+            chunk_index = int(chunk_index)
+        except (ValueError, TypeError):
+            continue
+
+        for offset in range(
+            -MAX_ADJACENT_CHUNKS,
+            MAX_ADJACENT_CHUNKS + 1,
+        ):
+            if offset == 0:
+                continue
+
+            adjacent_index = chunk_index + offset
+
+            if adjacent_index < 0:
+                continue
+
+            adjacent = get_adjacent_chunk(
+                client=client,
+                document_id=document_id,
+                chunk_index=adjacent_index,
+            )
+
+            if not adjacent:
+                continue
+
+            adjacent_id = str(
+                adjacent.get("chunk_id")
+            )
+
+            if adjacent_id in added_ids:
+                continue
+
+            result.append(adjacent)
+            added_ids.add(adjacent_id)
+
+            print(
+                "[RETRIEVAL] Added adjacent chunk: "
+                f"{adjacent_index}"
+            )
+
+    return result
+
+# =========================================================
+# ADJACENT FAQ-CHUNK RETRIEVAL
+# =========================================================
+
+def include_faq_continuations(chunks):
+    """
+    Retrieve neighbouring chunks for relevant FAQ results.
+
+    This helps recover answers that are split across
+    consecutive chunks.
+
+    Only retrieves chunks from the same document.
+    """
+
+    if not chunks:
+        return chunks
+
+    client = get_redis_client()
+
+    result = []
+    added_ids = set()
+
+    for chunk in chunks:
+
+        chunk_id = str(chunk.get("chunk_id"))
+
+        if chunk_id not in added_ids:
+            result.append(chunk)
+            added_ids.add(chunk_id)
+
+        faq_score = float(
+            chunk.get("faq_score", 0.0) or 0.0
+        )
+
+        answer_marker = chunk.get(
+            "has_answer_marker",
+            False,
+        )
+
+        # Expand only chunks that appear relevant to an FAQ.
+        if faq_score < 0.15 and not answer_marker:
+            continue
+
+        document_id = chunk.get("document_id")
+        chunk_index = chunk.get("chunk_index")
+
+        if document_id is None or chunk_index is None:
+            continue
+
+        try:
+            chunk_index = int(chunk_index)
+        except (ValueError, TypeError):
+            continue
+
+        for offset in range(
+            -MAX_ADJACENT_CHUNKS,
+            MAX_ADJACENT_CHUNKS + 1,
+        ):
+
+            if offset == 0:
+                continue
+
+            adjacent_index = chunk_index + offset
+
+            if adjacent_index < 0:
+                continue
+
+            adjacent = get_adjacent_chunk(
+                client=client,
+                document_id=document_id,
+                chunk_index=adjacent_index,
+            )
+
+            if not adjacent:
+                continue
+
+            adjacent_id = str(
+                adjacent.get("chunk_id")
+            )
+
+            if adjacent_id in added_ids:
+                continue
+
+            result.append(adjacent)
+            added_ids.add(adjacent_id)
+
+            print(
+                "[RETRIEVAL] Added FAQ adjacent chunk: "
+                f"{adjacent_index} "
+                f"(source chunk: {chunk_index})"
+            )
+
+    print(
+        "[RETRIEVAL] FAQ adjacent expansion: "
+        f"{len(chunks)} -> {len(result)} chunks"
+    )
+
+    return result
+# =========================================================
 # REDIS SEARCH FIELD SELECTION
 # =========================================================
 
 def get_return_fields():
-    """
-    These fields must exist in the Redis index schema.
-    """
-
     return [
         "text",
         "document_id",
@@ -404,6 +775,7 @@ def get_return_fields():
         "start_page",
         "end_page",
         "chunk_index",
+        "character_count",
     ]
 
 
@@ -412,13 +784,6 @@ def get_return_fields():
 # =========================================================
 
 def semantic_vector_search(query, top_k):
-    """
-    Independent semantic retrieval.
-
-    Redis compares the question embedding with the
-    embeddings stored for PDF chunks.
-    """
-
     start = time.perf_counter()
 
     client = get_redis_client()
@@ -453,7 +818,6 @@ def semantic_vector_search(query, top_k):
     chunks = []
 
     for doc in results.docs:
-
         distance = getattr(
             doc,
             "vector_distance",
@@ -466,9 +830,7 @@ def semantic_vector_search(query, top_k):
         )
 
         if chunk["text"].strip():
-
             chunk["matched_by_semantic"] = True
-
             chunks.append(chunk)
 
     elapsed = (
@@ -477,8 +839,7 @@ def semantic_vector_search(query, top_k):
 
     print(
         f"[RETRIEVAL] Semantic search: "
-        f"{elapsed:.2f} ms | "
-        f"Results: {len(chunks)}"
+        f"{elapsed:.2f} ms | Results: {len(chunks)}"
     )
 
     return chunks
@@ -489,33 +850,31 @@ def semantic_vector_search(query, top_k):
 # =========================================================
 
 def build_bm25_query(query):
-    """
-    Build an independent Redis full-text search query.
-
-    Only alphanumeric tokens are used. This avoids
-    inserting Redis query operators or special
-    punctuation from the user's question.
-
-    Example:
-
-        "Policyholder servicing turnaround times"
-
-    becomes approximately:
-
-        @text:(policyholder|servicing|turnaround|times)
-
-    Redis uses its full-text relevance scoring for
-    this search.
-    """
-
     terms = ordered_meaningful_terms(query)
 
     if not terms:
         return None
 
-    # The terms are extracted using our alphanumeric
-    # tokenizer, so query operators cannot be injected.
-    term_expression = "|".join(terms)
+    safe_terms = []
+
+    for term in terms:
+        tokens = re.findall(
+            r"[a-z0-9]+",
+            term.casefold(),
+        )
+
+        for token in tokens:
+            if (
+                token not in STOPWORDS
+                and len(token) > 1
+                and token not in safe_terms
+            ):
+                safe_terms.append(token)
+
+    if not safe_terms:
+        return None
+
+    term_expression = "|".join(safe_terms)
 
     return f"@text:({term_expression})"
 
@@ -525,13 +884,6 @@ def build_bm25_query(query):
 # =========================================================
 
 def bm25_text_search(query, top_k):
-    """
-    Independent lexical retrieval using Redis Search.
-
-    Unlike reranking, this search can retrieve chunks
-    that semantic vector search did not return.
-    """
-
     start = time.perf_counter()
 
     client = get_redis_client()
@@ -539,12 +891,10 @@ def bm25_text_search(query, top_k):
     bm25_query_string = build_bm25_query(query)
 
     if not bm25_query_string:
-
         print(
             "[RETRIEVAL] BM25 skipped: "
             "no meaningful query terms."
         )
-
         return []
 
     redis_query = (
@@ -564,7 +914,6 @@ def bm25_text_search(query, top_k):
     chunks = []
 
     for doc in results.docs:
-
         bm25_score = getattr(
             doc,
             "score",
@@ -577,9 +926,7 @@ def bm25_text_search(query, top_k):
         )
 
         if chunk["text"].strip():
-
             chunk["matched_by_bm25"] = True
-
             chunks.append(chunk)
 
     elapsed = (
@@ -588,8 +935,7 @@ def bm25_text_search(query, top_k):
 
     print(
         f"[RETRIEVAL] BM25 search: "
-        f"{elapsed:.2f} ms | "
-        f"Results: {len(chunks)}"
+        f"{elapsed:.2f} ms | Results: {len(chunks)}"
     )
 
     return chunks
@@ -600,17 +946,21 @@ def bm25_text_search(query, top_k):
 # =========================================================
 
 def remove_duplicate_chunks(chunks):
-    """
-    Remove identical text chunks from the same document.
-
-    If duplicate entries have different retrieval flags,
-    preserve those flags.
-    """
-
     unique_chunks = {}
 
-    for chunk in chunks:
+    flags = (
+        "matched_by_semantic",
+        "matched_by_bm25",
+        "matched_by_keyword",
+        "matched_by_phrase",
+        "matched_by_numeric",
+        "matched_by_fuzzy",
+        "matched_by_adjacent",
+        "matched_by_faq",
+        "has_answer_marker",
+    )
 
+    for chunk in chunks:
         text = normalize_text(
             chunk.get("text", "")
         )
@@ -624,63 +974,41 @@ def remove_duplicate_chunks(chunks):
             or ""
         )
 
-        key = (
-            document_id,
-            text,
-        )
+        key = (document_id, text)
 
         if key not in unique_chunks:
-
             unique_chunks[key] = chunk.copy()
-
             continue
 
         existing = unique_chunks[key]
 
-        # Preserve retrieval information from both entries.
-        for flag in (
-            "matched_by_semantic",
-            "matched_by_bm25",
-            "matched_by_keyword",
-            "matched_by_phrase",
-            "matched_by_numeric",
-            "matched_by_fuzzy",
-        ):
-
+        for flag in flags:
             existing[flag] = (
                 existing.get(flag, False)
                 or chunk.get(flag, False)
             )
 
-        # Keep the best available semantic distance.
         old_distance = existing.get("distance")
         new_distance = chunk.get("distance")
 
         if new_distance is not None:
-
             if (
                 old_distance is None
                 or new_distance < old_distance
             ):
-
                 existing["distance"] = new_distance
 
-        # Keep the best available BM25 score.
         old_bm25 = existing.get("bm25_score")
         new_bm25 = chunk.get("bm25_score")
 
         if new_bm25 is not None:
-
             if (
                 old_bm25 is None
                 or new_bm25 > old_bm25
             ):
-
                 existing["bm25_score"] = new_bm25
 
-    return list(
-        unique_chunks.values()
-    )
+    return list(unique_chunks.values())
 
 
 # =========================================================
@@ -688,22 +1016,13 @@ def remove_duplicate_chunks(chunks):
 # =========================================================
 
 def phrase_match_score(query, text):
-    """
-    Check whether the complete normalized query
-    occurs inside the chunk.
-    """
-
     query = normalize_text(query)
-
     text = normalize_text(text)
 
     if len(query) < 4:
         return 0.0
 
-    if query in text:
-        return 1.0
-
-    return 0.0
+    return 1.0 if query in text else 0.0
 
 
 # =========================================================
@@ -711,27 +1030,15 @@ def phrase_match_score(query, text):
 # =========================================================
 
 def keyword_match_score(query, text):
-    """
-    Calculate the fraction of meaningful query terms
-    found in the chunk.
-    """
-
     query_terms = meaningful_terms(query)
-
-    text_terms = set(
-        tokenize(text)
-    )
+    text_terms = set(tokenize(text))
 
     if not query_terms:
         return 0.0
 
-    matched = query_terms.intersection(
-        text_terms
-    )
+    matched = query_terms.intersection(text_terms)
 
-    return (
-        len(matched) / len(query_terms)
-    )
+    return len(matched) / len(query_terms)
 
 
 # =========================================================
@@ -739,17 +1046,6 @@ def keyword_match_score(query, text):
 # =========================================================
 
 def extract_numeric_terms(text):
-    """
-    Extract numbers with optional units.
-
-    Examples:
-        15 days
-        6 months
-        30
-        12.5%
-        24 hours
-    """
-
     pattern = (
         r"\b\d+(?:\.\d+)?"
         r"\s*(?:days?|months?|years?|hours?|minutes?|%)?"
@@ -768,11 +1064,6 @@ def extract_numeric_terms(text):
 
 
 def numeric_match_score(query, text):
-    """
-    Check whether numbers and durations from the
-    question are also present in the chunk.
-    """
-
     query_numbers = extract_numeric_terms(query)
 
     if not query_numbers:
@@ -780,13 +1071,9 @@ def numeric_match_score(query, text):
 
     text_numbers = extract_numeric_terms(text)
 
-    matched = query_numbers.intersection(
-        text_numbers
-    )
+    matched = query_numbers.intersection(text_numbers)
 
-    return (
-        len(matched) / len(query_numbers)
-    )
+    return len(matched) / len(query_numbers)
 
 
 # =========================================================
@@ -794,16 +1081,7 @@ def numeric_match_score(query, text):
 # =========================================================
 
 def fuzzy_match_score(query, text):
-    """
-    Allow small spelling differences between query
-    terms and chunk terms.
-
-    This is applied only to retrieved candidates,
-    not to every chunk in Redis.
-    """
-
     query_terms = meaningful_terms(query)
-
     text_terms = meaningful_terms(text)
 
     if not query_terms or not text_terms:
@@ -812,11 +1090,8 @@ def fuzzy_match_score(query, text):
     total_score = 0.0
 
     for query_term in query_terms:
-
         if query_term in text_terms:
-
             total_score += 1.0
-
             continue
 
         best_ratio = max(
@@ -832,12 +1107,9 @@ def fuzzy_match_score(query, text):
         )
 
         if best_ratio >= MIN_FUZZY_RATIO:
-
             total_score += best_ratio
 
-    return (
-        total_score / len(query_terms)
-    )
+    return total_score / len(query_terms)
 
 
 # =========================================================
@@ -845,28 +1117,26 @@ def fuzzy_match_score(query, text):
 # =========================================================
 
 def reciprocal_rank_fusion(result_lists):
-    """
-    Combine independent ranked result lists.
-
-    Formula:
-
-        RRF score = 1 / (RRF_K + rank)
-
-    A chunk appearing in both semantic and BM25
-    results receives contributions from both lists.
-    """
-
     fused_scores = defaultdict(float)
-
     chunks_by_id = {}
 
-    for result_list in result_lists:
+    flags = (
+        "matched_by_semantic",
+        "matched_by_bm25",
+        "matched_by_keyword",
+        "matched_by_phrase",
+        "matched_by_numeric",
+        "matched_by_fuzzy",
+        "matched_by_adjacent",
+        "matched_by_faq",
+        "has_answer_marker",
+    )
 
+    for result_list in result_lists:
         for rank, chunk in enumerate(
             result_list,
             start=1,
         ):
-
             chunk_id = chunk.get("chunk_id")
 
             if not chunk_id:
@@ -877,47 +1147,34 @@ def reciprocal_rank_fusion(result_lists):
             )
 
             if chunk_id not in chunks_by_id:
-
                 chunks_by_id[chunk_id] = chunk.copy()
-
             else:
-
                 existing = chunks_by_id[chunk_id]
 
-                for flag in (
-                    "matched_by_semantic",
-                    "matched_by_bm25",
-                ):
-
+                for flag in flags:
                     existing[flag] = (
                         existing.get(flag, False)
                         or chunk.get(flag, False)
                     )
 
-                # Preserve the best available distances.
                 old_distance = existing.get("distance")
                 new_distance = chunk.get("distance")
 
                 if new_distance is not None:
-
                     if (
                         old_distance is None
                         or new_distance < old_distance
                     ):
-
                         existing["distance"] = new_distance
 
-                # Preserve the best available BM25 score.
                 old_bm25 = existing.get("bm25_score")
                 new_bm25 = chunk.get("bm25_score")
 
                 if new_bm25 is not None:
-
                     if (
                         old_bm25 is None
                         or new_bm25 > old_bm25
                     ):
-
                         existing["bm25_score"] = new_bm25
 
     ranked = sorted(
@@ -929,11 +1186,9 @@ def reciprocal_rank_fusion(result_lists):
     results = []
 
     for chunk_id, score in ranked:
-
         chunk = chunks_by_id[chunk_id].copy()
 
         chunk["rrf_score"] = score
-
         chunk["match_score"] = score
 
         results.append(chunk)
@@ -942,26 +1197,33 @@ def reciprocal_rank_fusion(result_lists):
 
 
 # =========================================================
-# HYBRID TEXT RERANKING
+# FAQ-AWARE RERANKING
 # =========================================================
 
 def hybrid_rerank(query, chunks):
     """
-    Rerank the fused candidate pool using additional
-    text matching signals.
+    Rank candidates using:
 
-    RRF remains the primary retrieval score.
+      - Reciprocal rank fusion
+      - Exact phrase match
+      - Query keyword coverage
+      - Numeric match
+      - Fuzzy match
+      - FAQ question similarity
+      - Presence of an answer marker
 
-    Text matching adds smaller bonuses. These values
-    are ranking heuristics, not probabilities.
+    FAQ question similarity is important because two FAQs
+    can discuss the same broad topic but have different
+    answers.
     """
 
     start = time.perf_counter()
 
     ranked = []
 
-    for chunk in chunks:
+    query_terms = meaningful_terms(query)
 
+    for chunk in chunks:
         text = chunk.get("text", "")
 
         phrase_score = phrase_match_score(
@@ -984,6 +1246,13 @@ def hybrid_rerank(query, chunks):
             text,
         )
 
+        faq_score = faq_match_score(
+            query,
+            text,
+        )
+
+        answer_marker = has_answer_marker(text)
+
         chunk["matched_by_phrase"] = (
             phrase_score > 0
         )
@@ -1000,26 +1269,40 @@ def hybrid_rerank(query, chunks):
             fuzzy_score > 0
         )
 
-        # RRF is the main score.
-        rrf_score = chunk.get(
-            "rrf_score",
-            0.0,
+        chunk["matched_by_faq"] = (
+            faq_score > 0
         )
 
-        # Small text-matching bonuses.
+        chunk["has_answer_marker"] = answer_marker
+
+        rrf_score = float(
+            chunk.get("rrf_score", 0.0)
+        )
+
+        # Keep RRF as the base score, but use larger
+        # text bonuses to distinguish similar FAQs.
         text_bonus = (
-            phrase_score * 0.020
-            + keyword_score * 0.015
+            phrase_score * 0.035
+            + keyword_score * 0.025
             + numeric_score * 0.010
-            + fuzzy_score * 0.005
+            + fuzzy_score * 0.010
+            + faq_score * 0.060
         )
 
-        final_score = (
-            rrf_score + text_bonus
-        )
+        # A matching FAQ with its answer is more useful
+        # than a question-only chunk.
+        if answer_marker and faq_score >= 0.20:
+            text_bonus += 0.025
 
+        # Small bonus for answer-bearing text that has
+        # meaningful overlap with the query.
+        if answer_marker and keyword_score >= 0.25:
+            text_bonus += 0.010
+
+        final_score = rrf_score + text_bonus
+
+        chunk["faq_score"] = faq_score
         chunk["text_bonus"] = text_bonus
-
         chunk["match_score"] = final_score
 
         ranked.append(chunk)
@@ -1027,6 +1310,7 @@ def hybrid_rerank(query, chunks):
     ranked.sort(
         key=lambda item: (
             item["match_score"],
+            item.get("faq_score", 0.0),
             item.get("rrf_score", 0.0),
         ),
         reverse=True,
@@ -1037,11 +1321,97 @@ def hybrid_rerank(query, chunks):
     ) * 1000
 
     print(
-        f"[RETRIEVAL] Text reranking: "
+        f"[RETRIEVAL] FAQ-aware reranking: "
         f"{elapsed:.2f} ms"
     )
 
     return ranked
+
+
+# =========================================================
+# SELECT USEFUL ANSWER-BEARING CANDIDATES
+# =========================================================
+
+def prioritize_answer_bearing_chunks(
+    query,
+    chunks,
+    limit,
+):
+    """
+    Ensure a matching answer-bearing chunk is not
+    discarded merely because a question-only chunk
+    received a high semantic score.
+
+    This does not force every answer-bearing chunk to
+    the top. It only retains relevant FAQ answers.
+    """
+
+    if not chunks:
+        return []
+
+    selected = []
+    selected_ids = set()
+
+    # First preserve the highest-ranked results.
+    for chunk in chunks[:limit]:
+        chunk_id = chunk.get("chunk_id")
+
+        if chunk_id in selected_ids:
+            continue
+
+        selected.append(chunk)
+        selected_ids.add(chunk_id)
+
+    # Find relevant FAQ answers not already selected.
+    relevant_answers = [
+        chunk
+        for chunk in chunks
+        if (
+            chunk.get("has_answer_marker")
+            and chunk.get("faq_score", 0.0) >= 0.20
+            and chunk.get("match_score", 0.0) > 0
+        )
+    ]
+
+    for answer_chunk in relevant_answers:
+        chunk_id = answer_chunk.get("chunk_id")
+
+        if chunk_id in selected_ids:
+            continue
+
+        if len(selected) < limit:
+            selected.append(answer_chunk)
+            selected_ids.add(chunk_id)
+            continue
+
+        # Replace the lowest-ranked item only when the
+        # answer chunk has a stronger FAQ match.
+        lowest = min(
+            selected,
+            key=lambda item: item.get("match_score", 0.0),
+        )
+
+        if (
+            answer_chunk.get("faq_score", 0.0)
+            > lowest.get("faq_score", 0.0) + 0.15
+        ):
+            selected.remove(lowest)
+            selected_ids.discard(
+                lowest.get("chunk_id")
+            )
+
+            selected.append(answer_chunk)
+            selected_ids.add(chunk_id)
+
+    selected.sort(
+        key=lambda item: (
+            item.get("match_score", 0.0),
+            item.get("faq_score", 0.0),
+        ),
+        reverse=True,
+    )
+
+    return selected
 
 
 # =========================================================
@@ -1052,30 +1422,17 @@ def hybrid_search(
     query: str,
     top_k: int = DEFAULT_TOP_K,
 ) -> list[dict]:
-    """
-    Complete retrieval pipeline:
-
-        1. Check Redis index.
-        2. Semantic vector search.
-        3. Independent BM25 text search.
-        4. Reciprocal Rank Fusion.
-        5. Remove duplicate chunks.
-        6. Phrase, keyword, numeric and fuzzy reranking.
-        7. Return the best top_k chunks.
-    """
 
     total_start = time.perf_counter()
 
     query = str(query or "").strip()
 
     if not query:
-
         raise ValueError(
             "Search query cannot be empty."
         )
 
     if top_k < 1 or top_k > 20:
-
         raise ValueError(
             "top_k must be between 1 and 20."
         )
@@ -1099,7 +1456,7 @@ def hybrid_search(
     candidate_k = min(
         max(
             top_k * SEMANTIC_MULTIPLIER,
-            top_k,
+            MIN_RERANK_CANDIDATES,
         ),
         MAX_CANDIDATES,
     )
@@ -1107,13 +1464,13 @@ def hybrid_search(
     bm25_candidate_k = min(
         max(
             top_k * BM25_MULTIPLIER,
-            top_k,
+            MIN_RERANK_CANDIDATES,
         ),
         MAX_CANDIDATES,
     )
 
     # -----------------------------------------------------
-    # 3. Independent semantic retrieval
+    # 3. Semantic retrieval
     # -----------------------------------------------------
 
     semantic_chunks = semantic_vector_search(
@@ -1122,7 +1479,7 @@ def hybrid_search(
     )
 
     # -----------------------------------------------------
-    # 4. Independent BM25 retrieval
+    # 4. BM25 retrieval
     # -----------------------------------------------------
 
     bm25_chunks = bm25_text_search(
@@ -1131,7 +1488,7 @@ def hybrid_search(
     )
 
     # -----------------------------------------------------
-    # 5. Combine semantic and BM25 using RRF
+    # 5. Reciprocal Rank Fusion
     # -----------------------------------------------------
 
     fusion_start = time.perf_counter()
@@ -1148,7 +1505,7 @@ def hybrid_search(
     ) * 1000
 
     # -----------------------------------------------------
-    # 6. Remove duplicate text chunks
+    # 6. Remove duplicate chunks
     # -----------------------------------------------------
 
     dedup_start = time.perf_counter()
@@ -1162,7 +1519,7 @@ def hybrid_search(
     ) * 1000
 
     # -----------------------------------------------------
-    # 7. Text-based reranking
+    # 7. FAQ-aware reranking
     # -----------------------------------------------------
 
     ranked_chunks = hybrid_rerank(
@@ -1171,18 +1528,75 @@ def hybrid_search(
     )
 
     # -----------------------------------------------------
-    # 8. Return final results
+    # 8. Determine retrieval limit
     # -----------------------------------------------------
 
-    final_chunks = ranked_chunks[:top_k]
+    comprehensive = is_comprehensive_query(query)
+
+    if comprehensive:
+        retrieval_limit = min(
+            max(top_k, COMPREHENSIVE_TOP_K),
+            len(ranked_chunks),
+        )
+
+        print(
+            "[RETRIEVAL] Comprehensive query detected. "
+            f"Returning up to {retrieval_limit} chunks."
+        )
+    else:
+        retrieval_limit = min(
+            top_k,
+            len(ranked_chunks),
+        )
+
+    # -----------------------------------------------------
+    # 9. Preserve relevant answer-bearing chunks
+    # -----------------------------------------------------
+
+    final_chunks = prioritize_answer_bearing_chunks(
+        query=query,
+        chunks=ranked_chunks,
+        limit=retrieval_limit,
+    )
+
+    # -----------------------------------------------------
+    # 10. Expand adjacent table chunks
+    # -----------------------------------------------------
+# -----------------------------------------------------
+# 10. Expand adjacent FAQ and table chunks
+# -----------------------------------------------------
+
+    if final_chunks:
+
+        # Recover missing FAQ answer continuations.
+        final_chunks = include_faq_continuations(
+            final_chunks
+        )
+
+        # For comprehensive queries, also recover
+        # neighbouring table chunks.
+        if comprehensive:
+            final_chunks = include_table_continuations(
+                final_chunks
+            )
+
+        # Remove exact duplicate chunks after expansion.
+        final_chunks = remove_duplicate_chunks(
+            final_chunks
+        )
+
+        print(
+            "[RETRIEVAL] Final chunks after adjacent "
+            f"expansion: {len(final_chunks)}"
+        )
+
+    # -----------------------------------------------------
+    # 11. Performance summary
+    # -----------------------------------------------------
 
     total_time = (
         time.perf_counter() - total_start
     ) * 1000
-
-    # -----------------------------------------------------
-    # 9. Performance information
-    # -----------------------------------------------------
 
     print(
         "\n========== HYBRID SEARCH SUMMARY =========="
@@ -1214,6 +1628,16 @@ def hybrid_search(
     )
 
     print(
+        f"[RETRIEVAL] Comprehensive query: "
+        f"{comprehensive}"
+    )
+
+    print(
+        f"[RETRIEVAL] Retrieval limit: "
+        f"{retrieval_limit}"
+    )
+
+    print(
         f"[RETRIEVAL] Final chunks: "
         f"{len(final_chunks)}"
     )
@@ -1233,6 +1657,21 @@ def hybrid_search(
         f"{total_time:.2f} ms"
     )
 
+    print("\n[RETRIEVAL] Final ranking:")
+
+    for rank, chunk in enumerate(
+        final_chunks,
+        start=1,
+    ):
+        print(
+            f"{rank}. "
+            f"chunk={chunk.get('chunk_id')} | "
+            f"FAQ={chunk.get('faq_score', 0):.3f} | "
+            f"score={chunk.get('match_score', 0):.4f} | "
+            f"answer={chunk.get('has_answer_marker', False)} | "
+            f"pages={chunk.get('page_numbers', [])}"
+        )
+
     print(
         "============================================\n"
     )
@@ -1248,12 +1687,6 @@ def semantic_search(
     query: str,
     top_k: int = DEFAULT_TOP_K,
 ) -> list[dict]:
-    """
-    Kept for compatibility with existing API imports.
-
-    This now runs the complete hybrid pipeline.
-    """
-
     return hybrid_search(
         query=query,
         top_k=top_k,
@@ -1264,10 +1697,6 @@ def search_similar_chunks(
     query: str,
     top_k: int = DEFAULT_TOP_K,
 ) -> list[dict]:
-    """
-    Backward-compatible function for api.py.
-    """
-
     return hybrid_search(
         query=query,
         top_k=top_k,
