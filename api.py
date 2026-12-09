@@ -390,17 +390,22 @@ def get_page_text(page_data):
 
     return ""
 
-def format_page_wise_result(extraction_result):
-    """
-    Format physical pages and logical pages separately.
-    Preserve the existing physical-page response format.
-    """
 
-    # Physical pages
+# =========================================================
+# FORMAT PHYSICAL PAGES
+# =========================================================
+
+def format_page_wise_result(extraction_result):
+
     parser_pages = extraction_result.get("pages", [])
+
     formatted_pages = []
 
-    for index, page_data in enumerate(parser_pages, start=1):
+    for index, page_data in enumerate(
+        parser_pages,
+        start=1,
+    ):
+
         if not isinstance(page_data, dict):
             continue
 
@@ -414,32 +419,48 @@ def format_page_wise_result(extraction_result):
             "text": get_page_text(page_data),
         })
 
-    # Logical pages (individual columns/regions)
-    parser_logical_pages = extraction_result.get("logical_pages", [])
+    return formatted_pages
+
+
+# =========================================================
+# FORMAT LOGICAL PAGES
+# =========================================================
+
+def format_logical_page_wise_result(extraction_result):
+
+    parser_logical_pages = extraction_result.get(
+        "logical_pages",
+        [],
+    )
+
     formatted_logical_pages = []
 
-    for index, logical_data in enumerate(parser_logical_pages, start=1):
-        if not isinstance(logical_data, dict):
+    for index, page_data in enumerate(
+        parser_logical_pages,
+        start=1,
+    ):
+
+        if not isinstance(page_data, dict):
             continue
 
         formatted_logical_pages.append({
-            "logical_page_number": logical_data.get(
-                "logical_page_number", index
+            "logical_page_number": page_data.get(
+                "logical_page_number",
+                index,
             ),
-            "physical_page_number": logical_data.get(
+            "physical_page_number": page_data.get(
                 "physical_page_number"
             ),
-            "side": logical_data.get("side", "single"),
-            "text": get_page_text(logical_data),
-            "region_bbox": logical_data.get("region_bbox"),
-            "page_information": logical_data.get("page_information"),
+            "side": page_data.get("side"),
+            "text": get_page_text(page_data),
+            "region_bbox": page_data.get("region_bbox"),
+            "page_information": page_data.get(
+                "page_information"
+            ),
         })
 
-    return {
-        "pages": formatted_pages,
-        "logical_pages": formatted_logical_pages,
-        "statistics": extraction_result.get("statistics", {}),
-    }
+    return formatted_logical_pages
+
 
 # =========================================================
 # SHARED PDF PROCESSING
@@ -499,7 +520,8 @@ async def process_uploaded_pdf(
 
                 selected_pages = page_numbers
 
-            extraction_result = parse_pdf(
+            extraction_result = await run_in_threadpool(
+                parse_pdf,
                 str(pdf_path),
                 page_numbers=selected_pages,
             )
@@ -516,6 +538,8 @@ async def process_uploaded_pdf(
         raise
 
     except Exception as error:
+
+        traceback.print_exc()
 
         raise HTTPException(
             status_code=500,
@@ -547,15 +571,14 @@ async def extract_full_pdf(
         extraction_result
     )
 
+    logical_pages = format_logical_page_wise_result(
+        extraction_result
+    )
+
     full_text = "\n\n".join(
         page["text"]
         for page in pages
         if page["text"].strip()
-    )
-
-    logical_pages = extraction_result.get(
-        "logical_pages",
-        [],
     )
 
     response_data = {
@@ -589,6 +612,11 @@ async def extract_full_pdf(
 # ENDPOINT 2: PAGE-WISE TEXT
 # =========================================================
 
+
+# =========================================================
+# ENDPOINT 2: PAGE-WISE TEXT
+# =========================================================
+
 @app.post("/extract/page-wise")
 async def extract_page_wise(
     file: UploadFile = File(...),
@@ -597,16 +625,18 @@ async def extract_page_wise(
 
     filename = file.filename or ""
 
-    if not filename.lower().endswith(".pdf"):
-
-        await file.close()
-
-        raise HTTPException(
-            status_code=400,
-            detail="Please upload a PDF file.",
-        )
-
     try:
+
+        # STEP 1: Validate file
+
+        if not filename.lower().endswith(".pdf"):
+
+            raise HTTPException(
+                status_code=400,
+                detail="Please upload a PDF file.",
+            )
+
+        # STEP 2: Read uploaded PDF
 
         pdf_bytes = await file.read()
 
@@ -617,11 +647,15 @@ async def extract_page_wise(
                 detail="Uploaded PDF is empty.",
             )
 
+        # STEP 3: Create temporary PDF
+
         with tempfile.TemporaryDirectory() as temp_dir:
 
             pdf_path = Path(temp_dir) / "uploaded.pdf"
 
             pdf_path.write_bytes(pdf_bytes)
+
+            # STEP 4: Get physical page count
 
             with pymupdf.open(str(pdf_path)) as document:
 
@@ -629,12 +663,12 @@ async def extract_page_wise(
 
                     raise HTTPException(
                         status_code=400,
-                        detail=(
-                            "Encrypted PDFs are not supported yet."
-                        ),
+                        detail="Encrypted PDFs are not supported yet.",
                     )
 
                 total_pages = document.page_count
+
+            # STEP 5: Validate selected pages
 
             try:
 
@@ -650,19 +684,56 @@ async def extract_page_wise(
                     detail=str(error),
                 )
 
-           
-            formatted_result = format_page_wise_result(extraction_result)
+            # STEP 6: Extract PDF text
+
+            extraction_result = await run_in_threadpool(
+                parse_pdf,
+                str(pdf_path),
+                page_numbers=selected_pages,
+            )
+
+            # STEP 7: Format physical pages
+
+            formatted_pages = format_page_wise_result(
+                extraction_result
+            )
+
+            # STEP 8: Format logical pages
+
+            formatted_logical_pages = (
+                format_logical_page_wise_result(
+                    extraction_result
+                )
+            )
+
+            # STEP 9: Prepare response
 
             response_data = {
-            "filename": filename,
-            "total_physical_pages": total_pages,
-            "selected_physical_pages": selected_pages,
-            "processed_page_count": len(formatted_result["pages"]),
-            "pages": formatted_result["pages"],
-            "logical_pages": formatted_result["logical_pages"],
-            "statistics": formatted_result["statistics"],
+                "filename": filename,
+
+                "total_physical_pages": total_pages,
+
+                "selected_physical_pages": selected_pages,
+
+                "processed_page_count": len(
+                    formatted_pages
+                ),
+
+                "total_logical_pages": len(
+                    formatted_logical_pages
+                ),
+
+                "pages": formatted_pages,
+
+                "logical_pages": formatted_logical_pages,
+
+                "statistics": extraction_result.get(
+                    "statistics",
+                    {},
+                ),
             }
 
+            # STEP 10: Save JSON
 
             safe_name = get_safe_filename(filename)
 
@@ -683,6 +754,8 @@ async def extract_page_wise(
 
     except Exception as error:
 
+        traceback.print_exc()
+
         raise HTTPException(
             status_code=500,
             detail=(
@@ -694,7 +767,6 @@ async def extract_page_wise(
     finally:
 
         await file.close()
-
 
 # =========================================================
 # ENDPOINT 3: CHUNKING + EMBEDDING + VECTOR STORAGE
@@ -736,7 +808,6 @@ async def vectorize_document():
             str(latest_file),
         )
 
-        # Clear old cached answers after re-indexing.
         await run_in_threadpool(clear_cache)
 
         return {
@@ -757,6 +828,8 @@ async def vectorize_document():
         )
 
     except Exception as error:
+
+        traceback.print_exc()
 
         raise HTTPException(
             status_code=500,
@@ -827,13 +900,12 @@ async def ask_question(request: AskRequest):
     timings = {}
 
     conversation_id = request.conversation_id
+
     conversation_history = []
 
     try:
 
-        # -------------------------------------------------
         # STEP 1: LOAD CONVERSATION
-        # -------------------------------------------------
 
         if conversation_id:
 
@@ -856,9 +928,7 @@ async def ask_question(request: AskRequest):
 
         has_history = bool(conversation_history)
 
-        # -------------------------------------------------
         # STEP 2: CACHE LOOKUP
-        # -------------------------------------------------
 
         cached_response = None
 
@@ -887,7 +957,6 @@ async def ask_question(request: AskRequest):
                 "conversation_id": conversation_id,
             }
 
-            # Save the exchange in the selected chat.
             if conversation_id:
 
                 await run_in_threadpool(
@@ -916,18 +985,14 @@ async def ask_question(request: AskRequest):
         print("\n[ASK] CACHE MISS")
         print("[ASK] Starting retrieval.")
 
-        # -------------------------------------------------
-        # STEP 3: BUILD CONTEXT-AWARE RETRIEVAL QUERY
-        # -------------------------------------------------
+        # STEP 3: BUILD RETRIEVAL QUERY
 
         retrieval_query = build_retrieval_query(
             question,
             conversation_history,
         )
 
-        # -------------------------------------------------
         # STEP 4: REDIS RETRIEVAL
-        # -------------------------------------------------
 
         stage_start = perf_counter()
 
@@ -952,9 +1017,7 @@ async def ask_question(request: AskRequest):
             f"{len(retrieved_chunks)}"
         )
 
-        # -------------------------------------------------
         # STEP 5: OLLAMA GENERATION
-        # -------------------------------------------------
 
         stage_start = perf_counter()
 
@@ -977,9 +1040,7 @@ async def ask_question(request: AskRequest):
             f"{timings['ollama_generation_ms']} ms"
         )
 
-        # -------------------------------------------------
         # STEP 6: BUILD SOURCES
-        # -------------------------------------------------
 
         sources = []
 
@@ -994,9 +1055,7 @@ async def ask_question(request: AskRequest):
                 "distance": chunk.get("distance"),
             })
 
-        # -------------------------------------------------
         # STEP 7: BUILD RESPONSE
-        # -------------------------------------------------
 
         response_data = {
             "question": question,
@@ -1007,9 +1066,7 @@ async def ask_question(request: AskRequest):
             "conversation_id": conversation_id,
         }
 
-        # -------------------------------------------------
-        # STEP 8: SAVE MESSAGES
-        # -------------------------------------------------
+        # STEP 8: SAVE CHAT MESSAGES
 
         if conversation_id:
 
@@ -1027,9 +1084,7 @@ async def ask_question(request: AskRequest):
                 answer,
             )
 
-        # -------------------------------------------------
-        # STEP 9: SAVE INDEPENDENT ANSWER IN CACHE
-        # -------------------------------------------------
+        # STEP 9: SAVE ANSWER CACHE
 
         if retrieved_chunks and not has_history:
 
@@ -1055,9 +1110,7 @@ async def ask_question(request: AskRequest):
 
             print("[ASK] Answer saved in SQLite cache.")
 
-        # -------------------------------------------------
         # STEP 10: TOTAL TIME
-        # -------------------------------------------------
 
         timings["total_ms"] = round(
             (perf_counter() - total_start) * 1000,
@@ -1089,7 +1142,9 @@ async def ask_question(request: AskRequest):
     except Exception as error:
 
         print("\n========== ASK ERROR ==========")
+
         traceback.print_exc()
+
         print("================================\n")
 
         raise HTTPException(

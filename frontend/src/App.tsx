@@ -1,6 +1,9 @@
+
 import { useEffect, useRef, useState } from "react";
+import type { FormEvent, MouseEvent } from "react";
 import ReactMarkdown from "react-markdown";
 import remarkGfm from "remark-gfm";
+
 import {
   AlertCircle,
   Bot,
@@ -36,9 +39,17 @@ export default function App() {
   const fileInputRef = useRef<HTMLInputElement>(null);
   const messagesEndRef = useRef<HTMLDivElement>(null);
 
+  // Prevent duplicate initialization in React StrictMode.
+  const initializationRef = useRef(false);
+
+  // Track the currently selected conversation and message changes.
+  const activeIdRef = useRef("");
+  const interactionVersionRef = useRef(0);
+
   const [file, setFile] = useState<File | null>(null);
   const [vectorized, setVectorized] = useState(false);
   const [processing, setProcessing] = useState("");
+
   const [error, setError] = useState("");
 
   const [conversations, setConversations] = useState<Conversation[]>([]);
@@ -52,82 +63,130 @@ export default function App() {
   const [search, setSearch] = useState("");
   const [deletingId, setDeletingId] = useState("");
 
-  const activeChat = conversations.find((c) => c.id === activeId);
+  const setCurrentChat = (id: string) => {
+    activeIdRef.current = id;
+    setActiveId(id);
+  };
+
+  const activeChat = conversations.find((chat) => chat.id === activeId);
 
   const filteredChats = conversations.filter((chat) =>
-    (chat.title || "New chat").toLowerCase().includes(search.toLowerCase())
+    (chat.title || "New chat")
+      .toLowerCase()
+      .includes(search.toLowerCase())
   );
 
-  const getError = (err: unknown) => {
-    if (
-      typeof err === "object" &&
-      err !== null &&
-      "response" in err &&
-      typeof err.response === "object" &&
-      err.response !== null &&
-      "data" in err.response
-    ) {
-      return JSON.stringify(err.response.data);
+  // -----------------------------------------------------
+  // ERROR HANDLING
+  // -----------------------------------------------------
+
+  const getError = (err: unknown): string => {
+    if (typeof err === "object" && err !== null && "response" in err) {
+      const response = (
+        err as {
+          response?: {
+            data?: {
+              detail?: unknown;
+            };
+          };
+        }
+      ).response;
+
+      const detail = response?.data?.detail;
+
+      if (typeof detail === "string") return detail;
+      if (detail) return JSON.stringify(detail);
     }
 
     return err instanceof Error ? err.message : "Something went wrong.";
   };
 
-  // Load saved conversations when the application starts.
-  useEffect(() => {
-    let mounted = true;
+  // -----------------------------------------------------
+  // INITIAL CONVERSATION LOADING
+  // -----------------------------------------------------
 
-    async function loadChats() {
+  useEffect(() => {
+    if (initializationRef.current) return;
+
+    initializationRef.current = true;
+
+    const loadChats = async () => {
+      const startingVersion = interactionVersionRef.current;
+
       try {
         setHistoryLoading(true);
+        setError("");
 
         const chats = await getConversations();
+        const recentChats = chats.slice(0, 7);
 
-        if (!mounted) return;
+        setConversations(recentChats);
 
-        setConversations(chats.slice(0, 7));
+        // The user may already have started a new chat or asked
+        // a question while the conversation list was loading.
+        if (interactionVersionRef.current !== startingVersion) {
+          return;
+        }
 
-        if (chats.length > 0) {
-          const firstChat = chats[0];
+        if (recentChats.length > 0) {
+          const firstChat = recentChats[0];
 
-          setActiveId(firstChat.id);
+          setCurrentChat(firstChat.id);
 
-          const detail = await getConversation(firstChat.id);
+          // Do not block the whole interface while loading messages.
+          try {
+            const detail = await getConversation(firstChat.id);
 
-          if (!mounted) return;
+            if (
+              interactionVersionRef.current === startingVersion &&
+              activeIdRef.current === firstChat.id
+            ) {
+              setMessages(detail.messages || []);
 
-          setMessages(detail.messages || []);
+              setConversations((previous) =>
+                previous.map((chat) =>
+                  chat.id === firstChat.id
+                    ? { ...chat, ...detail }
+                    : chat
+                )
+              );
+            }
+          } catch (detailError) {
+            console.error("Could not load initial chat:", detailError);
+          }
         } else {
-          const newChat = await createConversation();
+          const newChat = await createConversation("New chat");
 
-          if (!mounted) return;
-
-          setConversations([newChat]);
-          setActiveId(newChat.id);
-          setMessages([]);
+          if (interactionVersionRef.current === startingVersion) {
+            setConversations([newChat]);
+            setCurrentChat(newChat.id);
+            setMessages([]);
+          }
         }
       } catch (err) {
-        if (mounted) setError(getError(err));
+        setError(getError(err));
       } finally {
-        if (mounted) setHistoryLoading(false);
+        setHistoryLoading(false);
       }
-    }
-
-    loadChats();
-
-    return () => {
-      mounted = false;
     };
+
+    void loadChats();
   }, []);
 
-  // Automatically scroll to the latest message.
+  // -----------------------------------------------------
+  // AUTO SCROLL
+  // -----------------------------------------------------
+
   useEffect(() => {
     messagesEndRef.current?.scrollIntoView({
       behavior: "smooth",
     });
   }, [messages, chatLoading]);
 
-  // Select a PDF.
+  // -----------------------------------------------------
+  // PDF SELECTION
+  // -----------------------------------------------------
+
   const handleFileChange = (selected?: File) => {
     if (!selected) return;
 
@@ -135,7 +194,7 @@ export default function App() {
       selected.type !== "application/pdf" &&
       !selected.name.toLowerCase().endsWith(".pdf")
     ) {
-      setError("Please select a PDF file.");
+      setError("Please select a valid PDF file.");
       return;
     }
 
@@ -144,7 +203,10 @@ export default function App() {
     setError("");
   };
 
-  // Extract PDF.
+  // -----------------------------------------------------
+  // PDF EXTRACTION
+  // -----------------------------------------------------
+
   const handleExtract = async () => {
     if (!file) {
       setError("Please select a PDF first.");
@@ -157,42 +219,57 @@ export default function App() {
 
       await extractFull(file);
 
-      setProcessing("");
+      setVectorized(false);
     } catch (err) {
       setError(getError(err));
+    } finally {
       setProcessing("");
     }
   };
 
-  // Vectorize PDF.
+  // -----------------------------------------------------
+  // VECTORIZE
+  // -----------------------------------------------------
+
   const handleVectorize = async () => {
+    if (!file) {
+      setError("Please select a PDF first.");
+      return;
+    }
+
     try {
       setProcessing("vectorize");
       setError("");
 
-      await vectorize();
+      const result = await vectorize();
+      console.log("VECTORIZE RESPONSE:", result);
 
       setVectorized(true);
-      setProcessing("");
     } catch (err) {
       setError(getError(err));
+    } finally {
       setProcessing("");
     }
   };
 
-  // Create a new conversation.
+  // -----------------------------------------------------
+  // CREATE NEW CHAT
+  // -----------------------------------------------------
+
   const handleNewChat = async () => {
     if (chatLoading) return;
 
     try {
       setError("");
+      interactionVersionRef.current++;
 
-      const newChat = await createConversation();
+      const newChat = await createConversation("New chat");
 
-      const updatedChats = await getConversations();
+      setConversations((previous) =>
+        [newChat, ...previous.filter((chat) => chat.id !== newChat.id)].slice(0, 7)
+      );
 
-      setConversations(updatedChats.slice(0, 7));
-      setActiveId(newChat.id);
+      setCurrentChat(newChat.id);
       setMessages([]);
       setQuestion("");
       setSidebarOpen(false);
@@ -201,59 +278,107 @@ export default function App() {
     }
   };
 
-  // Switch between saved conversations.
-  const handleSelectChat = async (id: string) => {
+  // -----------------------------------------------------
+  // SELECT PREVIOUS CHAT
+  // -----------------------------------------------------
+
+  const handleSelectChat = async (conversationId: string) => {
+    if (!conversationId) return;
+
+    interactionVersionRef.current++;
+    const thisVersion = interactionVersionRef.current;
+
+    setCurrentChat(conversationId);
+    setMessages([]);
+    setQuestion("");
+    setError("");
+    setSidebarOpen(false);
+    setHistoryLoading(true);
+
     try {
-      setError("");
-      setActiveId(id);
-      setSidebarOpen(false);
+      const conversation = await getConversation(conversationId);
 
-      const chat = await getConversation(id);
+      // Ignore stale responses if the user has switched chats
+      // or submitted a question while this request was pending.
+      if (
+        interactionVersionRef.current === thisVersion &&
+        activeIdRef.current === conversationId
+      ) {
+        setMessages(
+          Array.isArray(conversation.messages)
+            ? conversation.messages
+            : []
+        );
 
-      setMessages(chat.messages || []);
-
-      setConversations((previous) =>
-        previous.map((item) =>
-          item.id === id ? { ...item, ...chat } : item
-        )
-      );
+        setConversations((previous) =>
+          previous.map((chat) =>
+            chat.id === conversationId
+              ? { ...chat, ...conversation }
+              : chat
+          )
+        );
+      }
     } catch (err) {
-      setError(getError(err));
+      if (interactionVersionRef.current === thisVersion) {
+        setError(getError(err));
+      }
+    } finally {
+      if (interactionVersionRef.current === thisVersion) {
+        setHistoryLoading(false);
+      }
     }
   };
 
-  // Delete an individual conversation.
+  // -----------------------------------------------------
+  // DELETE CHAT
+  // -----------------------------------------------------
+
   const handleDeleteChat = async (
-    event: React.MouseEvent,
+    event: MouseEvent<HTMLButtonElement>,
     id: string
   ) => {
     event.stopPropagation();
 
-    if (deletingId) return;
+    if (deletingId || chatLoading) return;
 
-    const confirmed = window.confirm(
-      "Are you sure you want to delete this conversation?"
-    );
-
-    if (!confirmed) return;
+    if (!window.confirm("Are you sure you want to delete this conversation?")) {
+      return;
+    }
 
     try {
       setDeletingId(id);
+      setError("");
 
       await deleteConversation(id);
 
       const remaining = conversations.filter((chat) => chat.id !== id);
-
       setConversations(remaining);
 
-      if (activeId === id) {
+      if (activeIdRef.current === id) {
+        interactionVersionRef.current++;
+
         if (remaining.length > 0) {
-          await handleSelectChat(remaining[0].id);
+          const nextChat = remaining[0];
+
+          setCurrentChat(nextChat.id);
+          setMessages([]);
+
+          setHistoryLoading(true);
+
+          try {
+            const detail = await getConversation(nextChat.id);
+
+            if (activeIdRef.current === nextChat.id) {
+              setMessages(detail.messages || []);
+            }
+          } finally {
+            setHistoryLoading(false);
+          }
         } else {
-          const newChat = await createConversation();
+          const newChat = await createConversation("New chat");
 
           setConversations([newChat]);
-          setActiveId(newChat.id);
+          setCurrentChat(newChat.id);
           setMessages([]);
         }
       }
@@ -264,99 +389,131 @@ export default function App() {
     }
   };
 
-const handleAsk = async (event?: React.FormEvent) => {
-  event?.preventDefault();
+  // -----------------------------------------------------
+  // ASK QUESTION
+  // -----------------------------------------------------
 
-  const currentQuestion = question.trim();
+  const handleAsk = async (event?: FormEvent<HTMLFormElement>) => {
+    event?.preventDefault();
 
-  if (!currentQuestion || !activeId || chatLoading) {
-    return;
-  }
+    const currentQuestion = question.trim();
 
-  const userMessage: ChatMessage = {
-    role: "user",
-    content: currentQuestion,
-    created_at: new Date().toISOString(),
-  };
-
-  setMessages((previous) => [...previous, userMessage]);
-  setQuestion("");
-  setChatLoading(true);
-  setError("");
-
-  try {
-    // If a PDF is vectorized, use RAG.
-    // Otherwise, use normal Ollama chat.
-    const useRag = vectorized;
-
-    const response = await askQuestion(
-      currentQuestion,
-      activeId,
-      useRag
-    );
-
-    const answer =
-      response.answer ??
-      response.response ??
-      response.message ??
-      "No answer was returned.";
-
-    const assistantMessage: ChatMessage = {
-      role: "assistant",
-      content:
-        typeof answer === "string"
-          ? answer
-          : JSON.stringify(answer, null, 2),
-      created_at: new Date().toISOString(),
-    };
-
-    setMessages((previous) => [
-      ...previous,
-      assistantMessage,
-    ]);
-
-    const title =
-      activeChat?.title === "New chat" || !activeChat?.title
-        ? currentQuestion.slice(0, 45)
-        : activeChat.title;
-
-    setConversations((previous) =>
-      previous.map((chat) =>
-        chat.id === activeId
-          ? {
-              ...chat,
-              title,
-              updated_at: new Date().toISOString(),
-            }
-          : chat
-      )
-    );
+    // IMPORTANT: Do not block questions just because history is loading.
+    if (!currentQuestion || chatLoading) return;
 
     try {
-      const updated = await getConversation(activeId);
+      setError("");
+
+      let conversationId = activeIdRef.current;
+
+      // Create a valid conversation if none is selected.
+      if (!conversationId) {
+        const newChat = await createConversation("New chat");
+
+        conversationId = newChat.id;
+
+        setCurrentChat(conversationId);
+
+        setConversations((previous) =>
+          [newChat, ...previous].slice(0, 7)
+        );
+      }
+
+      // Increment version so an older history request cannot
+      // overwrite the messages created by this question.
+      interactionVersionRef.current++;
+
+      const requestVersion = interactionVersionRef.current;
+
+      const userMessage: ChatMessage = {
+        role: "user",
+        content: currentQuestion,
+        created_at: new Date().toISOString(),
+      };
+
+      setMessages((previous) => [...previous, userMessage]);
+      setQuestion("");
+      setChatLoading(true);
+
+      const response = await askQuestion(
+        currentQuestion,
+        conversationId
+      );
+
+      console.log("QUESTION:", currentQuestion);
+      console.log("CONVERSATION ID:", conversationId);
+      console.log("BACKEND RESPONSE:", response);
+
+      const answer = response.answer;
+
+      if (typeof answer !== "string" || !answer.trim()) {
+        throw new Error("The backend returned an empty answer.");
+      }
+
+      const assistantMessage: ChatMessage = {
+        role: "assistant",
+        content: answer,
+        created_at: new Date().toISOString(),
+      };
+
+      // Only update the visible messages if the user is
+      // still viewing the conversation where the question was sent.
+      if (
+        activeIdRef.current === conversationId &&
+        interactionVersionRef.current === requestVersion
+      ) {
+        setMessages((previous) => [...previous, assistantMessage]);
+      }
+
+      const currentChat = conversations.find(
+        (chat) => chat.id === conversationId
+      );
+
+      const title =
+        !currentChat || currentChat.title === "New chat"
+          ? currentQuestion.slice(0, 45)
+          : currentChat.title;
 
       setConversations((previous) =>
         previous.map((chat) =>
-          chat.id === activeId
-            ? { ...chat, ...updated }
+          chat.id === conversationId
+            ? {
+                ...chat,
+                title,
+                updated_at: new Date().toISOString(),
+              }
             : chat
         )
       );
-    } catch {
-      // Keep the answer displayed.
-    }
-  } catch (err) {
-    setError(getError(err));
-  } finally {
-    setChatLoading(false);
-  }
-};
 
+      // Refresh saved conversation data without blocking the answer.
+      void getConversation(conversationId)
+        .then((updated) => {
+          setConversations((previous) =>
+            previous.map((chat) =>
+              chat.id === conversationId
+                ? { ...chat, ...updated }
+                : chat
+            )
+          );
+        })
+        .catch((historyError) => {
+          console.warn("History refresh failed:", historyError);
+        });
+    } catch (err) {
+      setError(getError(err));
+    } finally {
+      setChatLoading(false);
+    }
+  };
+
+  // -----------------------------------------------------
+  // UI
+  // -----------------------------------------------------
 
   return (
     <div className="flex h-screen overflow-hidden bg-[#f7f9f8] text-slate-800">
 
-      {/* Mobile sidebar overlay */}
       {sidebarOpen && (
         <div
           onClick={() => setSidebarOpen(false)}
@@ -365,39 +522,33 @@ const handleAsk = async (event?: React.FormEvent) => {
       )}
 
       {/* SIDEBAR */}
+
       <aside
         className={`fixed inset-y-0 left-0 z-40 flex w-[285px] flex-col border-r border-slate-200 bg-white transition-transform lg:static lg:translate-x-0 ${
           sidebarOpen ? "translate-x-0" : "-translate-x-full"
         }`}
       >
-        {/* Logo */}
         <div className="flex h-[75px] items-center gap-3 border-b px-5">
           <div className="flex h-10 w-10 items-center justify-center rounded-xl bg-emerald-600 text-white">
             <FileText size={22} />
           </div>
 
           <div>
-            <h1 className="text-lg font-bold text-slate-900">
-              DocuMind
-            </h1>
+            <h1 className="text-lg font-bold text-slate-900">DocuMind</h1>
             <p className="text-[11px] text-slate-400">
               Your PDF knowledge space
             </p>
           </div>
 
-          <button
-            onClick={() => setSidebarOpen(false)}
-            className="ml-auto lg:hidden"
-          >
+          <button onClick={() => setSidebarOpen(false)} className="ml-auto lg:hidden">
             <X size={19} />
           </button>
         </div>
 
-        {/* New chat */}
         <div className="p-4">
           <button
             onClick={handleNewChat}
-            disabled={chatLoading || historyLoading}
+            disabled={chatLoading}
             className="flex w-full items-center justify-center gap-2 rounded-xl bg-emerald-600 px-4 py-3 text-sm font-semibold text-white hover:bg-emerald-700 disabled:opacity-50"
           >
             <Plus size={18} />
@@ -408,19 +559,16 @@ const handleAsk = async (event?: React.FormEvent) => {
             <p className="text-[11px] font-bold uppercase tracking-wider text-slate-400">
               Recent conversations
             </p>
-
             <span className="rounded-full bg-emerald-50 px-2 py-1 text-xs font-semibold text-emerald-700">
               {conversations.length}/7
             </span>
           </div>
 
-          {/* Search chats */}
           <div className="relative mt-3">
             <Search
               size={15}
               className="absolute left-3 top-1/2 -translate-y-1/2 text-slate-400"
             />
-
             <input
               value={search}
               onChange={(e) => setSearch(e.target.value)}
@@ -430,9 +578,8 @@ const handleAsk = async (event?: React.FormEvent) => {
           </div>
         </div>
 
-        {/* Conversation list */}
         <div className="flex-1 space-y-1 overflow-y-auto px-3 pb-4">
-          {historyLoading ? (
+          {historyLoading && conversations.length === 0 ? (
             <div className="flex justify-center py-8 text-xs text-slate-400">
               <Loader2 className="mr-2 animate-spin" size={15} />
               Loading chats...
@@ -452,26 +599,20 @@ const handleAsk = async (event?: React.FormEvent) => {
                     : "text-slate-600 hover:bg-slate-50"
                 }`}
               >
-                <MessageSquare
-                  size={16}
-                  className="shrink-0 text-emerald-600"
-                />
+                <MessageSquare size={16} className="shrink-0 text-emerald-600" />
 
                 <div className="min-w-0 flex-1">
                   <p className="truncate text-xs font-semibold">
                     {chat.title || "New chat"}
                   </p>
-
                   <p className="mt-1 text-[10px] text-slate-400">
                     {chat.messages?.length || 0} messages
                   </p>
                 </div>
 
                 <button
-                  onClick={(event) =>
-                    handleDeleteChat(event, chat.id)
-                  }
-                  disabled={deletingId === chat.id}
+                  onClick={(event) => handleDeleteChat(event, chat.id)}
+                  disabled={deletingId === chat.id || chatLoading}
                   className="rounded-md p-1.5 text-slate-300 opacity-0 hover:bg-red-50 hover:text-red-600 group-hover:opacity-100"
                   title="Delete chat"
                 >
@@ -486,37 +627,23 @@ const handleAsk = async (event?: React.FormEvent) => {
           )}
         </div>
 
-        {/* Sidebar footer */}
         <div className="border-t p-4">
           <div className="flex items-center gap-3 rounded-xl bg-slate-50 p-3">
             <Sparkles className="text-emerald-600" size={20} />
-
             <div>
-              <p className="text-xs font-semibold">
-                Private workspace
-              </p>
-              <p className="text-[10px] text-slate-400">
-                Conversation history
-              </p>
+              <p className="text-xs font-semibold">Private workspace</p>
+              <p className="text-[10px] text-slate-400">Conversation history</p>
             </div>
-
-            <CheckCircle2
-              size={17}
-              className="ml-auto text-emerald-500"
-            />
+            <CheckCircle2 size={17} className="ml-auto text-emerald-500" />
           </div>
         </div>
       </aside>
 
       {/* MAIN CONTENT */}
-      <main className="flex min-w-0 flex-1 flex-col">
 
-        {/* Header */}
+      <main className="flex min-w-0 flex-1 flex-col">
         <header className="flex h-[75px] shrink-0 items-center gap-3 border-b bg-white px-5 sm:px-7">
-          <button
-            onClick={() => setSidebarOpen(true)}
-            className="text-slate-500 lg:hidden"
-          >
+          <button onClick={() => setSidebarOpen(true)} className="text-slate-500 lg:hidden">
             <Menu size={21} />
           </button>
 
@@ -524,7 +651,6 @@ const handleAsk = async (event?: React.FormEvent) => {
             <h2 className="truncate text-sm font-bold text-slate-900">
               {activeChat?.title || "New conversation"}
             </h2>
-
             <p className="text-[11px] text-slate-400">
               Chat with your documents
             </p>
@@ -539,23 +665,17 @@ const handleAsk = async (event?: React.FormEvent) => {
         <div className="flex-1 overflow-y-auto">
           <div className="mx-auto max-w-6xl space-y-5 p-4 sm:p-7">
 
-            {/* PDF UPLOAD AND VECTORIZE */}
-            <section className="grid gap-4 md:grid-cols-2">
+            {/* PDF UPLOAD AND VECTOR DATABASE */}
 
-              {/* PDF Upload */}
+            <section className="grid gap-4 md:grid-cols-2">
               <div className="rounded-2xl border bg-white p-5 shadow-sm">
                 <div className="mb-4 flex items-center gap-3">
                   <div className="rounded-xl bg-emerald-50 p-3 text-emerald-700">
                     <Upload size={20} />
                   </div>
-
                   <div>
-                    <h3 className="text-sm font-bold">
-                      Upload Document
-                    </h3>
-                    <p className="text-[11px] text-slate-400">
-                      Select your PDF file
-                    </p>
+                    <h3 className="text-sm font-bold">Upload Document</h3>
+                    <p className="text-[11px] text-slate-400">Select your PDF file</p>
                   </div>
                 </div>
 
@@ -564,9 +684,7 @@ const handleAsk = async (event?: React.FormEvent) => {
                   type="file"
                   accept=".pdf,application/pdf"
                   className="hidden"
-                  onChange={(e) =>
-                    handleFileChange(e.target.files?.[0])
-                  }
+                  onChange={(e) => handleFileChange(e.target.files?.[0])}
                 />
 
                 {!file ? (
@@ -574,39 +692,26 @@ const handleAsk = async (event?: React.FormEvent) => {
                     onClick={() => fileInputRef.current?.click()}
                     className="flex min-h-[110px] w-full flex-col items-center justify-center rounded-xl border-2 border-dashed border-slate-200 bg-slate-50 hover:border-emerald-400"
                   >
-                    <FileText
-                      size={25}
-                      className="mb-2 text-emerald-600"
-                    />
-
-                    <span className="text-xs font-semibold">
-                      Choose PDF file
-                    </span>
-
+                    <FileText size={25} className="mb-2 text-emerald-600" />
+                    <span className="text-xs font-semibold">Choose PDF file</span>
                     <span className="mt-1 text-[10px] text-slate-400">
                       Only PDF documents
                     </span>
                   </button>
                 ) : (
                   <div className="flex items-center gap-3 rounded-xl border border-emerald-100 bg-emerald-50 p-3">
-                    <FileText
-                      size={22}
-                      className="text-emerald-600"
-                    />
-
+                    <FileText size={22} className="text-emerald-600" />
                     <div className="min-w-0 flex-1">
-                      <p className="truncate text-xs font-semibold">
-                        {file.name}
-                      </p>
+                      <p className="truncate text-xs font-semibold">{file.name}</p>
                       <p className="text-[10px] text-slate-500">
                         {(file.size / 1024 / 1024).toFixed(2)} MB
                       </p>
                     </div>
-
                     <button
                       onClick={() => {
                         setFile(null);
                         setVectorized(false);
+                        if (fileInputRef.current) fileInputRef.current.value = "";
                       }}
                     >
                       <X size={17} />
@@ -625,23 +730,18 @@ const handleAsk = async (event?: React.FormEvent) => {
                     ) : (
                       <FileText size={15} />
                     )}
-
                     Extract PDF Content
                   </button>
                 )}
               </div>
 
-              {/* Vectorization */}
               <div className="rounded-2xl border bg-white p-5 shadow-sm">
                 <div className="mb-4 flex items-center gap-3">
                   <div className="rounded-xl bg-violet-50 p-3 text-violet-700">
                     <Database size={20} />
                   </div>
-
                   <div>
-                    <h3 className="text-sm font-bold">
-                      Vector Database
-                    </h3>
+                    <h3 className="text-sm font-bold">Vector Database</h3>
                     <p className="text-[11px] text-slate-400">
                       Prepare document for semantic search
                     </p>
@@ -651,14 +751,11 @@ const handleAsk = async (event?: React.FormEvent) => {
                 <div className="rounded-xl bg-violet-50 p-4">
                   <div className="flex items-center justify-between">
                     <div>
-                      <p className="text-xs font-semibold">
-                        Create Embeddings
-                      </p>
+                      <p className="text-xs font-semibold">Create Embeddings</p>
                       <p className="mt-1 text-[10px] text-slate-500">
                         all-MiniLM-L6-v2
                       </p>
                     </div>
-
                     <span
                       className={`rounded-full px-3 py-1 text-[10px] font-semibold ${
                         vectorized
@@ -680,34 +777,25 @@ const handleAsk = async (event?: React.FormEvent) => {
                     ) : (
                       <Database size={15} />
                     )}
-
-                    {vectorized
-                      ? "Vectorization Completed"
-                      : "Start Vectorization"}
+                    {vectorized ? "Vectorization Completed" : "Start Vectorization"}
                   </button>
                 </div>
               </div>
             </section>
 
-            {/* CHAT SECTION */}
-            <section className="flex min-h-[480px] flex-col overflow-hidden rounded-2xl border bg-white shadow-sm">
+            {/* CHAT */}
 
-              {/* Chat header */}
+            <section className="flex min-h-[480px] flex-col overflow-hidden rounded-2xl border bg-white shadow-sm">
               <div className="flex items-center gap-3 border-b px-5 py-4">
                 <div className="rounded-xl bg-emerald-50 p-2.5 text-emerald-700">
                   <MessageSquare size={20} />
                 </div>
-
                 <div>
-                  <h3 className="text-sm font-bold">
-                    Chat with your PDF
-                  </h3>
-
+                  <h3 className="text-sm font-bold">Chat with your PDF</h3>
                   <p className="text-[11px] text-slate-400">
                     {messages.length} messages
                   </p>
                 </div>
-
                 <button
                   onClick={handleNewChat}
                   disabled={chatLoading}
@@ -718,25 +806,16 @@ const handleAsk = async (event?: React.FormEvent) => {
                 </button>
               </div>
 
-              {/* Messages */}
               <div className="flex-1 space-y-5 bg-[#fbfcfb] p-4 sm:p-6">
-
                 {messages.length === 0 && !chatLoading && (
                   <div className="flex min-h-[280px] flex-col items-center justify-center text-center">
                     <div className="mb-4 rounded-2xl bg-emerald-50 p-4 text-emerald-600">
                       <Sparkles size={28} />
                     </div>
-
-                    <h3 className="text-sm font-bold">
-                      Where should we start?
-                    </h3>
-
+                    <h3 className="text-sm font-bold">Where should we start?</h3>
                     <p className="mt-2 max-w-sm text-xs leading-6 text-slate-400">
-                      Upload your PDF, extract its content, and
-                      vectorize it. Then ask questions about your
-                      document.
+                      Ask questions about your indexed PDF. Your answers will include source information when available.
                     </p>
-
                     <div className="mt-5 flex flex-wrap justify-center gap-2">
                       {[
                         "Summarize this document",
@@ -759,9 +838,7 @@ const handleAsk = async (event?: React.FormEvent) => {
                   <div
                     key={message.id || index}
                     className={`flex items-start gap-3 ${
-                      message.role === "user"
-                        ? "flex-row-reverse"
-                        : ""
+                      message.role === "user" ? "flex-row-reverse" : ""
                     }`}
                   >
                     <div
@@ -771,11 +848,7 @@ const handleAsk = async (event?: React.FormEvent) => {
                           : "bg-emerald-100 text-emerald-700"
                       }`}
                     >
-                      {message.role === "user" ? (
-                        <User size={16} />
-                      ) : (
-                        <Bot size={17} />
-                      )}
+                      {message.role === "user" ? <User size={16} /> : <Bot size={17} />}
                     </div>
 
                     <div
@@ -789,9 +862,7 @@ const handleAsk = async (event?: React.FormEvent) => {
                         message.content
                       ) : (
                         <div className="prose prose-sm max-w-none prose-headings:text-slate-900 prose-p:leading-7 prose-li:leading-7">
-                          <ReactMarkdown
-                            remarkPlugins={[remarkGfm]}
-                          >
+                          <ReactMarkdown remarkPlugins={[remarkGfm]}>
                             {message.content}
                           </ReactMarkdown>
                         </div>
@@ -805,12 +876,8 @@ const handleAsk = async (event?: React.FormEvent) => {
                     <div className="flex h-9 w-9 items-center justify-center rounded-full bg-emerald-100 text-emerald-700">
                       <Bot size={17} />
                     </div>
-
                     <div className="flex items-center gap-2 rounded-xl border bg-white px-4 py-3 text-xs text-slate-500">
-                      <Loader2
-                        size={15}
-                        className="animate-spin text-emerald-600"
-                      />
+                      <Loader2 size={15} className="animate-spin text-emerald-600" />
                       Searching your document...
                     </div>
                   </div>
@@ -819,60 +886,43 @@ const handleAsk = async (event?: React.FormEvent) => {
                 <div ref={messagesEndRef} />
               </div>
 
-              {/* Message input */}
+              {/* INPUT IS NOT DISABLED BY HISTORY LOADING */}
+
               <form
                 onSubmit={handleAsk}
                 className="border-t bg-white p-4 sm:p-5"
               >
-                {!vectorized && (
-                  
-<p className="mb-2 text-[10px] text-slate-500">
-  {vectorized
-    ? "PDF Chat mode: Answers are based on your uploaded document."
-    : "General Chat mode: Ask any question without uploading a PDF."}
-</p>
-
-                )}
+                <p className="mb-2 text-[10px] text-slate-500">
+                  Document Q&A: Ask questions about your indexed PDF.
+                </p>
 
                 <div className="flex items-end gap-2 rounded-xl border bg-slate-50 p-2 focus-within:border-emerald-400 focus-within:bg-white">
-                  
-<textarea
-  value={question}
-  onChange={(e) => setQuestion(e.target.value)}
-  onKeyDown={(e) => {
-    if (e.key === "Enter" && !e.shiftKey) {
-      e.preventDefault();
-      handleAsk();
-    }
-  }}
-  disabled={chatLoading}
-  rows={1}
-  placeholder={
-    vectorized
-      ? "Ask anything about your PDF..."
-      : "Ask me anything..."
-  }
-  className="max-h-32 min-h-[40px] flex-1 resize-y bg-transparent px-2 py-2 text-xs outline-none"
-/>
+                  <textarea
+                    value={question}
+                    onChange={(e) => setQuestion(e.target.value)}
+                    onKeyDown={(e) => {
+                      if (e.key === "Enter" && !e.shiftKey) {
+                        e.preventDefault();
+                        void handleAsk();
+                      }
+                    }}
+                    disabled={chatLoading}
+                    rows={1}
+                    placeholder="Ask a question about your document..."
+                    className="max-h-32 min-h-[40px] flex-1 resize-y bg-transparent px-2 py-2 text-xs outline-none"
+                  />
 
-
-                  
-<button
-  type="submit"
-  disabled={
-    !question.trim() ||
-    chatLoading ||
-    !activeId
-  }
-  className="flex h-10 w-10 shrink-0 items-center justify-center rounded-lg bg-emerald-600 text-white hover:bg-emerald-700 disabled:bg-slate-300"
->
-  {chatLoading ? (
-    <Loader2 size={17} className="animate-spin" />
-  ) : (
-    <Send size={17} />
-  )}
-</button>
-
+                  <button
+                    type="submit"
+                    disabled={!question.trim() || chatLoading}
+                    className="flex h-10 w-10 shrink-0 items-center justify-center rounded-lg bg-emerald-600 text-white hover:bg-emerald-700 disabled:bg-slate-300"
+                  >
+                    {chatLoading ? (
+                      <Loader2 size={17} className="animate-spin" />
+                    ) : (
+                      <Send size={17} />
+                    )}
+                  </button>
                 </div>
 
                 <p className="mt-2 text-center text-[9px] text-slate-400">
@@ -881,15 +931,10 @@ const handleAsk = async (event?: React.FormEvent) => {
               </form>
             </section>
 
-            {/* ERROR MESSAGE */}
             {error && (
               <div className="flex items-start gap-3 rounded-xl border border-red-100 bg-red-50 p-3 text-xs text-red-700">
                 <AlertCircle size={17} className="shrink-0" />
-
-                <p className="flex-1 break-words">
-                  {error}
-                </p>
-
+                <p className="flex-1 break-words">{error}</p>
                 <button onClick={() => setError("")}>
                   <X size={15} />
                 </button>

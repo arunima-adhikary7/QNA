@@ -1,3 +1,4 @@
+
 import axios from "axios";
 
 const api = axios.create({
@@ -6,6 +7,16 @@ const api = axios.create({
 });
 
 export type ApiResponse = Record<string, unknown>;
+
+export type AskResponse = {
+  question: string;
+  answer: string;
+  retrieved_chunks_count?: number;
+  sources?: Array<Record<string, unknown>>;
+  cache_hit?: boolean;
+  conversation_id?: string | null;
+  timings?: Record<string, number>;
+};
 
 export type ChatMessage = {
   id?: string;
@@ -24,32 +35,89 @@ export type Conversation = {
   document_id?: string | null;
 };
 
+// =====================================================
+// NORMALIZE CONVERSATION RESPONSE
+// =====================================================
+
 function unwrapConversation(data: unknown): Conversation {
   const root = (data ?? {}) as Record<string, unknown>;
+
   const raw = (root.conversation ?? root) as Record<string, unknown>;
+
   const id = String(raw.conversation_id ?? raw.id ?? "");
+
+  const rawMessages = Array.isArray(raw.messages)
+    ? raw.messages
+    : [];
+
+  const messages: ChatMessage[] = rawMessages
+    .map((item) => {
+      const message = item as Record<string, unknown>;
+
+      const role =
+        message.role === "user" || message.role === "assistant"
+          ? message.role
+          : null;
+
+      const content =
+        typeof message.content === "string"
+          ? message.content
+          : typeof message.message === "string"
+            ? message.message
+            : "";
+
+      if (!role || !content) return null;
+
+      return {
+        id:
+          typeof message.id === "string"
+            ? message.id
+            : undefined,
+        role,
+        content,
+        created_at:
+          typeof message.created_at === "string"
+            ? message.created_at
+            : undefined,
+      };
+    })
+    .filter((message): message is ChatMessage => message !== null);
 
   return {
     id,
     conversation_id: id,
     title: String(raw.title ?? "New chat"),
-    messages: Array.isArray(raw.messages)
-      ? (raw.messages as ChatMessage[])
-      : [],
+    messages,
+
     created_at:
-      typeof raw.created_at === "string" ? raw.created_at : undefined,
+      typeof raw.created_at === "string"
+        ? raw.created_at
+        : undefined,
+
     updated_at:
-      typeof raw.updated_at === "string" ? raw.updated_at : undefined,
+      typeof raw.updated_at === "string"
+        ? raw.updated_at
+        : undefined,
+
     document_id:
-      typeof raw.document_id === "string" ? raw.document_id : null,
+      typeof raw.document_id === "string"
+        ? raw.document_id
+        : null,
   };
 }
 
-export async function extractFull(file: File): Promise<ApiResponse> {
+// =====================================================
+// PDF EXTRACTION
+// =====================================================
+
+export async function extractFull(
+  file: File
+): Promise<ApiResponse> {
   const formData = new FormData();
   formData.append("file", file);
 
   const response = await api.post("/extract/full", formData);
+
   return response.data;
 }
 
@@ -58,38 +126,76 @@ export async function extractPages(
   pages: string
 ): Promise<ApiResponse> {
   const formData = new FormData();
+
   formData.append("file", file);
   formData.append("pages", pages);
 
   const response = await api.post("/extract/page-wise", formData);
+
   return response.data;
 }
+
+// =====================================================
+// VECTORIZATION
+// =====================================================
 
 export async function vectorize(): Promise<ApiResponse> {
   const response = await api.post("/vectorize");
+
   return response.data;
 }
+
+// =====================================================
+// ASK QUESTION
+// =====================================================
 
 export async function askQuestion(
   question: string,
-  conversationId?: string,
-  useRag: boolean = false
-): Promise<ApiResponse> {
-  const response = await api.post("/ask", {
-    question,
-    ...(conversationId
-      ? { conversation_id: conversationId }
-      : {}),
-    use_rag: useRag,
-  });
+  conversationId: string
+): Promise<AskResponse> {
+  const cleanedQuestion = question.trim();
+
+  if (!cleanedQuestion) {
+    throw new Error("Please enter a question.");
+  }
+
+  if (!conversationId) {
+    throw new Error("Please create or select a conversation first.");
+  }
+
+  const payload = {
+    question: cleanedQuestion,
+    top_k: 5,
+    conversation_id: conversationId,
+  };
+
+  const response = await api.post<AskResponse>(
+    "/ask",
+    payload
+  );
+
+  console.log("ASK API RESPONSE:", response.data);
+
+  if (
+    typeof response.data.answer !== "string" ||
+    !response.data.answer.trim()
+  ) {
+    throw new Error("The server returned an empty answer.");
+  }
 
   return response.data;
 }
 
+// =====================================================
+// GET ALL CONVERSATIONS
+// =====================================================
 
 export async function getConversations(): Promise<Conversation[]> {
   const response = await api.get("/conversations");
-  const data = response.data as Record<string, unknown>;
+
+  const data = response.data as
+    | Record<string, unknown>
+    | unknown[];
 
   const rows = Array.isArray(data)
     ? data
@@ -102,22 +208,42 @@ export async function getConversations(): Promise<Conversation[]> {
     .filter((item) => item.id);
 }
 
+// =====================================================
+// CREATE NEW CONVERSATION
+// =====================================================
+
 export async function createConversation(
   title = "New chat"
 ): Promise<Conversation> {
   const response = await api.post("/conversations", { title });
+
   const conversation = unwrapConversation(response.data);
 
   if (!conversation.id) {
-    throw new Error("The server did not return a conversation ID.");
+    console.error(
+      "Invalid conversation creation response:",
+      response.data
+    );
+
+    throw new Error(
+      "The server did not return a conversation ID."
+    );
   }
 
   return conversation;
 }
 
+// =====================================================
+// GET SINGLE CONVERSATION
+// =====================================================
+
 export async function getConversation(
   conversationId: string
 ): Promise<Conversation> {
+  if (!conversationId) {
+    throw new Error("Conversation ID is missing.");
+  }
+
   const response = await api.get(
     `/conversations/${encodeURIComponent(conversationId)}`
   );
@@ -125,12 +251,15 @@ export async function getConversation(
   const conversation = unwrapConversation(response.data);
 
   if (!conversation.id) {
-    conversation.id = conversationId;
-    conversation.conversation_id = conversationId;
+    throw new Error("Invalid conversation response from server.");
   }
 
   return conversation;
 }
+
+// =====================================================
+// DELETE CONVERSATION
+// =====================================================
 
 export async function deleteConversation(
   conversationId: string
@@ -139,3 +268,5 @@ export async function deleteConversation(
     `/conversations/${encodeURIComponent(conversationId)}`
   );
 }
+
+export default api;

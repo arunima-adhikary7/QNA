@@ -35,6 +35,8 @@ MODEL_DIMENSION = 384
 CHUNK_SIZE = 1200
 CHUNK_OVERLAP = 300
 
+MAX_FAQ_SIZE = 2400
+
 VECTOR_DB_DIR = PROJECT_ROOT / "vector_db"
 CHUNK_OUTPUT_DIR = PROJECT_ROOT / "parsed_output" / "chunks"
 
@@ -51,15 +53,14 @@ EF_CONSTRUCTION = 200
 
 MIN_BOUNDARY_RATIO = 0.50
 
-# Maximum size of an FAQ unit before it must be split.
-MAX_FAQ_SIZE = 2400
 
-# Patterns for FAQ-style question and answer blocks.
+# FAQ question markers.
 QUESTION_PATTERN = re.compile(
     r"(?im)^\s*(?:Q(?:uestion)?\.?\s*[:.]?\s*|"
     r"\d+[.)]\s*)(?=\S)"
 )
 
+# FAQ answer markers.
 ANSWER_PATTERN = re.compile(
     r"(?im)^\s*(?:Ans(?:wer)?\.?\s*[:.]?\s*)"
 )
@@ -73,9 +74,11 @@ _redis_client = None
 
 
 def get_redis_client():
+
     global _redis_client
 
     if _redis_client is None:
+
         client = redis.Redis(
             host=REDIS_HOST,
             port=REDIS_PORT,
@@ -86,6 +89,7 @@ def get_redis_client():
         )
 
         client.ping()
+
         _redis_client = client
 
     return _redis_client
@@ -96,6 +100,7 @@ def get_redis_client():
 # =========================================================
 
 def ensure_vector_index():
+
     client = get_redis_client()
 
     schema = [
@@ -129,6 +134,7 @@ def ensure_vector_index():
     ]
 
     try:
+
         client.ft(INDEX_NAME).create_index(
             schema,
             definition=IndexDefinition(
@@ -140,8 +146,13 @@ def ensure_vector_index():
         print("[VECTOR] Redis vector index created.")
 
     except ResponseError as error:
+
         if "already exists" in str(error).lower():
-            print("[VECTOR] Redis vector index already exists.")
+
+            print(
+                "[VECTOR] Redis vector index already exists."
+            )
+
         else:
             raise
 
@@ -151,17 +162,25 @@ def ensure_vector_index():
 # =========================================================
 
 def load_cleaned_document(json_path):
+
     json_path = Path(json_path)
 
     if not json_path.exists():
+
         raise FileNotFoundError(
             f"Cleaned JSON not found: {json_path}"
         )
 
-    with open(json_path, "r", encoding="utf-8") as file:
+    with open(
+        json_path,
+        "r",
+        encoding="utf-8",
+    ) as file:
+
         document = json.load(file)
 
     if not isinstance(document, dict):
+
         raise ValueError(
             "Invalid cleaned document format."
         )
@@ -174,28 +193,37 @@ def load_cleaned_document(json_path):
 # =========================================================
 
 def normalize_page_number(value):
+
     if value is None:
         return None
 
     try:
         return int(value)
+
     except (TypeError, ValueError):
+
         value = str(value).strip()
+
         return value if value else None
 
 
 def numeric_page_sort_key(value):
+
     try:
         return (0, int(value))
+
     except (TypeError, ValueError):
+
         return (1, str(value))
 
 
 def unique_values(values):
+
     result = []
     seen = set()
 
     for value in values:
+
         if value is None:
             continue
 
@@ -215,6 +243,7 @@ def unique_values(values):
 # =========================================================
 
 def get_page_text(page):
+
     if not isinstance(page, dict):
         return ""
 
@@ -226,9 +255,11 @@ def get_page_text(page):
         "extracted_text",
         "plain_text",
     ):
+
         value = page.get(key)
 
         if isinstance(value, str) and value.strip():
+
             return value.strip()
 
     return ""
@@ -239,15 +270,35 @@ def get_page_text(page):
 # =========================================================
 
 def get_document_pages(document):
-    physical_pages = document.get("pages")
+    """
+    Always prefer logical pages.
 
-    if isinstance(physical_pages, list) and physical_pages:
-        return physical_pages
+    Physical pages can contain mixed two-column text.
+    Logical pages contain the separated column content.
+    """
 
     logical_pages = document.get("logical_pages")
 
-    if isinstance(logical_pages, list):
+    if isinstance(logical_pages, list) and logical_pages:
+
+        print(
+            f"[VECTOR] Using {len(logical_pages)} logical pages."
+        )
+
         return logical_pages
+
+    physical_pages = document.get("pages")
+
+    if isinstance(physical_pages, list) and physical_pages:
+
+        print(
+            "[VECTOR] WARNING: Logical pages unavailable. "
+            f"Using {len(physical_pages)} physical pages."
+        )
+
+        return physical_pages
+
+    print("[VECTOR] No usable document pages found.")
 
     return []
 
@@ -257,6 +308,7 @@ def get_document_pages(document):
 # =========================================================
 
 def prepare_document_text(document):
+
     pages = get_document_pages(document)
 
     combined_text = []
@@ -265,6 +317,7 @@ def prepare_document_text(document):
     current_position = 0
 
     for page in pages:
+
         if not isinstance(page, dict):
             continue
 
@@ -274,6 +327,7 @@ def prepare_document_text(document):
             continue
 
         if combined_text:
+
             combined_text.append("\n\n")
             current_position += 2
 
@@ -309,7 +363,18 @@ def prepare_document_text(document):
             "side": side,
         })
 
-    return "".join(combined_text), page_references
+    text = "".join(combined_text)
+
+    print(
+        f"[VECTOR] Prepared {len(page_references)} "
+        f"page references."
+    )
+
+    print(
+        f"[VECTOR] Combined document characters: {len(text)}"
+    )
+
+    return text, page_references
 
 
 # =========================================================
@@ -318,14 +383,12 @@ def prepare_document_text(document):
 
 def find_faq_units(text):
     """
-    Detect FAQ question-and-answer blocks.
+    Identify individual FAQ question-and-answer units.
 
-    A question starts at a Q. or Question. marker.
-    Its answer is retained with that question until
-    the next question marker or end of document.
+    Each unit starts at a question marker and ends immediately
+    before the next question marker.
 
-    This avoids splitting a question from its answer
-    during normal chunk construction.
+    This is used to keep different FAQs in separate chunks.
     """
 
     question_matches = list(
@@ -338,6 +401,7 @@ def find_faq_units(text):
     units = []
 
     for index, match in enumerate(question_matches):
+
         start = match.start()
 
         end = (
@@ -353,28 +417,49 @@ def find_faq_units(text):
 
         answer_match = ANSWER_PATTERN.search(unit_text)
 
-        if answer_match:
-            units.append({
-                "start": start,
-                "end": end,
-                "text": unit_text,
-                "has_answer": True,
-            })
+        if not answer_match:
+            continue
+
+        leading_spaces = (
+            len(text[start:end])
+            - len(text[start:end].lstrip())
+        )
+
+        trailing_spaces = (
+            len(text[start:end])
+            - len(text[start:end].rstrip())
+        )
+
+        actual_start = start + leading_spaces
+        actual_end = end - trailing_spaces
+
+        units.append({
+            "start": actual_start,
+            "end": actual_end,
+            "text": text[actual_start:actual_end],
+            "has_answer": True,
+        })
+
+    print(
+        f"[VECTOR] Detected {len(units)} FAQ units."
+    )
 
     return units
 
 
 # =========================================================
-# FIND A SAFE CHUNK END
+# FIND SAFE CHUNK END
 # =========================================================
 
 def find_chunk_end(text, start, hard_end):
+
     minimum_boundary = (
         start
-        + int((hard_end - start) * MIN_BOUNDARY_RATIO)
+        + int(
+            (hard_end - start) * MIN_BOUNDARY_RATIO
+        )
     )
 
-    # Prefer paragraph or line boundary.
     newline_boundary = text.rfind(
         "\n",
         minimum_boundary,
@@ -382,9 +467,9 @@ def find_chunk_end(text, start, hard_end):
     )
 
     if newline_boundary >= minimum_boundary:
+
         return newline_boundary + 1
 
-    # Prefer whitespace.
     space_boundary = text.rfind(
         " ",
         minimum_boundary,
@@ -397,9 +482,13 @@ def find_chunk_end(text, start, hard_end):
         hard_end,
     )
 
-    boundary = max(space_boundary, tab_boundary)
+    boundary = max(
+        space_boundary,
+        tab_boundary,
+    )
 
     if boundary >= minimum_boundary:
+
         return boundary + 1
 
     return hard_end
@@ -415,6 +504,7 @@ def find_next_chunk_start(
     current_end,
     overlap,
 ):
+
     candidate_start = max(
         current_start + 1,
         current_end - overlap,
@@ -423,7 +513,6 @@ def find_next_chunk_start(
     if candidate_start >= current_end:
         return current_end
 
-    # First try to align with the next line.
     newline_position = text.find(
         "\n",
         candidate_start,
@@ -431,11 +520,13 @@ def find_next_chunk_start(
     )
 
     if newline_position != -1:
+
         next_start = newline_position + 1
+
     else:
+
         next_start = candidate_start
 
-        # Avoid starting inside a word.
         while (
             next_start < current_end
             and next_start < len(text)
@@ -443,6 +534,7 @@ def find_next_chunk_start(
             and not text[next_start - 1].isspace()
             and not text[next_start].isspace()
         ):
+
             next_start += 1
 
     if next_start <= current_start:
@@ -455,106 +547,188 @@ def find_next_chunk_start(
 
 
 # =========================================================
-# SPLIT OVERSIZED FAQ UNIT
+# GENERIC TEXT CHUNKING
+# =========================================================
+
+def split_text_region(
+    text,
+    region_start,
+    region_end,
+    chunk_size=CHUNK_SIZE,
+    overlap=CHUNK_OVERLAP,
+):
+    """
+    Split non-FAQ text into normal overlapping chunks.
+
+    Returns original document character offsets.
+    """
+
+    chunks = []
+
+    start = region_start
+
+    while start < region_end:
+
+        hard_end = min(
+            start + chunk_size,
+            region_end,
+        )
+
+        if hard_end < region_end:
+
+            end = find_chunk_end(
+                text,
+                start,
+                hard_end,
+            )
+
+        else:
+
+            end = hard_end
+
+        raw_text = text[start:end]
+
+        leading_spaces = (
+            len(raw_text) - len(raw_text.lstrip())
+        )
+
+        trailing_spaces = (
+            len(raw_text) - len(raw_text.rstrip())
+        )
+
+        actual_start = start + leading_spaces
+        actual_end = end - trailing_spaces
+
+        if actual_end > actual_start:
+
+            chunks.append({
+                "text": text[
+                    actual_start:actual_end
+                ],
+                "start": actual_start,
+                "end": actual_end,
+            })
+
+        if end >= region_end:
+            break
+
+        next_start = find_next_chunk_start(
+            text=text,
+            current_start=start,
+            current_end=end,
+            overlap=overlap,
+        )
+
+        if next_start <= start:
+            next_start = end
+
+        if next_start >= region_end:
+            break
+
+        start = next_start
+
+    return chunks
+
+
+# =========================================================
+# SPLIT OVERSIZED FAQ
 # =========================================================
 
 def split_large_faq_unit(
     text,
     start,
     end,
-    chunk_size,
-    overlap,
+    chunk_size=CHUNK_SIZE,
+    overlap=CHUNK_OVERLAP,
 ):
     """
-    An unusually long FAQ is split only when necessary.
+    Split only exceptionally long FAQ entries.
 
-    The question and the beginning of its answer are kept
-    together in the first segment.
+    The first chunk includes the FAQ question and answer
+    heading whenever possible.
     """
-
-    unit_text = text[start:end]
-
-    if len(unit_text) <= MAX_FAQ_SIZE:
-        return [{
-            "text": unit_text.strip(),
-            "start": start,
-            "end": end,
-        }]
 
     segments = []
 
     current_start = start
+
     first_segment = True
 
     while current_start < end:
+
         hard_end = min(
             current_start + chunk_size,
             end,
         )
 
         if hard_end < end:
+
             current_end = find_chunk_end(
                 text,
                 current_start,
                 hard_end,
             )
+
         else:
+
             current_end = hard_end
 
         if first_segment:
+
             answer_match = ANSWER_PATTERN.search(
                 text[current_start:current_end]
             )
 
             if answer_match:
+
                 answer_end = (
-                    current_start
-                    + answer_match.end()
+                    current_start + answer_match.end()
                 )
 
-                # Try to include some answer text.
                 minimum_answer_end = min(
                     end,
                     answer_end + 250,
                 )
 
                 if current_end < minimum_answer_end:
+
                     current_end = min(
                         end,
                         minimum_answer_end,
                     )
 
                     if current_end < end:
+
                         newline = text.rfind(
                             "\n",
-                            current_end - 80,
+                            max(current_start, current_end - 80),
                             current_end,
                         )
 
                         if newline != -1:
                             current_end = newline + 1
 
-        segment_text = text[
-            current_start:current_end
-        ].strip()
+        raw_text = text[current_start:current_end]
 
-        if segment_text:
-            leading = len(
-                text[current_start:current_end]
-            ) - len(
-                text[current_start:current_end].lstrip()
-            )
+        leading_spaces = (
+            len(raw_text) - len(raw_text.lstrip())
+        )
 
-            trailing = len(
-                text[current_start:current_end]
-            ) - len(
-                text[current_start:current_end].rstrip()
-            )
+        trailing_spaces = (
+            len(raw_text) - len(raw_text.rstrip())
+        )
+
+        actual_start = current_start + leading_spaces
+        actual_end = current_end - trailing_spaces
+
+        if actual_end > actual_start:
 
             segments.append({
-                "text": segment_text,
-                "start": current_start + leading,
-                "end": current_end - trailing,
+                "text": text[
+                    actual_start:actual_end
+                ],
+                "start": actual_start,
+                "end": actual_end,
             })
 
         if current_end >= end:
@@ -571,6 +745,7 @@ def split_large_faq_unit(
             next_start = current_end
 
         current_start = next_start
+
         first_segment = False
 
     return segments
@@ -586,159 +761,133 @@ def split_document_text(
     overlap=CHUNK_OVERLAP,
 ):
     """
-    FAQ-aware, line-aware chunking.
+    FAQ-aware document chunking.
 
-    Priority:
-      1. Keep FAQ question and answer together.
-      2. Keep complete lines where possible.
-      3. Preserve table rows where possible.
-      4. Retain contextual overlap.
-      5. Split oversized FAQ blocks only when necessary.
+    Rules:
+
+    1. Each FAQ gets its own chunk whenever possible.
+    2. Different FAQs are never combined into one FAQ chunk.
+    3. Very long FAQs are split only when necessary.
+    4. Non-FAQ text is chunked separately.
+    5. Original character offsets are preserved.
     """
 
-    if not isinstance(text, str) or not text:
+    if not isinstance(text, str) or not text.strip():
         return []
 
     if chunk_size <= 0:
+
         raise ValueError(
             "chunk_size must be positive."
         )
 
     if overlap < 0 or overlap >= chunk_size:
+
         raise ValueError(
             "overlap must be >= 0 and smaller than chunk_size."
         )
 
     faq_units = find_faq_units(text)
 
-    protected_ranges = [
-        (unit["start"], unit["end"])
-        for unit in faq_units
-    ]
+    if not faq_units:
+
+        print(
+            "[VECTOR] No FAQ units detected. "
+            "Using normal text chunking."
+        )
+
+        return split_text_region(
+            text,
+            0,
+            len(text),
+            chunk_size,
+            overlap,
+        )
 
     chunks = []
-    text_length = len(text)
-    start = 0
 
-    while start < text_length:
-        hard_end = min(
-            start + chunk_size,
-            text_length,
-        )
+    current_position = 0
 
-        if hard_end < text_length:
-            end = find_chunk_end(
-                text,
-                start,
-                hard_end,
-            )
-        else:
-            end = hard_end
+    for faq in faq_units:
 
-        # If a chunk boundary falls inside an FAQ unit,
-        # extend the chunk to include the complete FAQ.
-        extended_end = end
+        faq_start = faq["start"]
+        faq_end = faq["end"]
 
-        for faq_start, faq_end in protected_ranges:
-            if faq_start < end < faq_end:
-                if faq_end - start <= MAX_FAQ_SIZE:
-                    extended_end = max(
-                        extended_end,
-                        faq_end,
-                    )
-                else:
-                    extended_end = max(
-                        extended_end,
-                        faq_start,
-                    )
-                break
+        # Chunk text before this FAQ separately.
+        if faq_start > current_position:
 
-        end = min(
-            extended_end,
-            text_length,
-        )
-
-        # Handle oversized FAQ units separately.
-        oversized_faq = None
-
-        for faq_start, faq_end in protected_ranges:
-            if (
-                faq_start <= start < faq_end
-                and faq_end - faq_start > MAX_FAQ_SIZE
-            ):
-                oversized_faq = (
-                    faq_start,
-                    faq_end,
-                )
-                break
-
-        if oversized_faq:
-            faq_start, faq_end = oversized_faq
-
-            faq_segments = split_large_faq_unit(
+            normal_chunks = split_text_region(
                 text=text,
-                start=max(start, faq_start),
+                region_start=current_position,
+                region_end=faq_start,
+                chunk_size=chunk_size,
+                overlap=overlap,
+            )
+
+            chunks.extend(normal_chunks)
+
+        faq_length = faq_end - faq_start
+
+        if faq_length <= MAX_FAQ_SIZE:
+
+            # Keep the complete FAQ as one chunk.
+            chunks.append({
+                "text": text[faq_start:faq_end].strip(),
+                "start": faq_start,
+                "end": faq_end,
+            })
+
+            print(
+                "[VECTOR] Kept FAQ as one chunk:",
+                f"{faq_length} characters."
+            )
+
+        else:
+
+            print(
+                "[VECTOR] Splitting oversized FAQ:",
+                f"{faq_length} characters."
+            )
+
+            faq_chunks = split_large_faq_unit(
+                text=text,
+                start=faq_start,
                 end=faq_end,
                 chunk_size=chunk_size,
                 overlap=overlap,
             )
 
-            chunks.extend(faq_segments)
+            chunks.extend(faq_chunks)
 
-            start = faq_end
-            continue
+        current_position = faq_end
 
-        raw_text = text[start:end]
+    # Chunk remaining text after the final FAQ.
+    if current_position < len(text):
 
-        leading_spaces = (
-            len(raw_text) - len(raw_text.lstrip())
-        )
-
-        trailing_spaces = (
-            len(raw_text) - len(raw_text.rstrip())
-        )
-
-        actual_start = start + leading_spaces
-        actual_end = end - trailing_spaces
-
-        if actual_end > actual_start:
-            chunks.append({
-                "text": text[
-                    actual_start:actual_end
-                ],
-                "start": actual_start,
-                "end": actual_end,
-            })
-
-        if end >= text_length:
-            break
-
-        next_start = find_next_chunk_start(
+        remaining_chunks = split_text_region(
             text=text,
-            current_start=start,
-            current_end=end,
+            region_start=current_position,
+            region_end=len(text),
+            chunk_size=chunk_size,
             overlap=overlap,
         )
 
-        # Do not restart inside a protected FAQ block.
-        for faq_start, faq_end in protected_ranges:
-            if faq_start < next_start < faq_end:
-                next_start = faq_start
-                break
+        chunks.extend(remaining_chunks)
 
-        if next_start <= start:
-            next_start = end
+    # Preserve document order.
+    chunks.sort(
+        key=lambda item: (
+            item["start"],
+            item["end"],
+        )
+    )
 
-        if next_start >= text_length:
-            break
-
-        start = next_start
-
-    # Remove exact duplicate chunks.
+    # Remove exact duplicates.
     unique_chunks = []
     seen = set()
 
     for chunk in chunks:
+
         key = (
             chunk["start"],
             chunk["end"],
@@ -750,6 +899,11 @@ def split_document_text(
 
         seen.add(key)
         unique_chunks.append(chunk)
+
+    print(
+        "[VECTOR] Final chunks:",
+        len(unique_chunks)
+    )
 
     return unique_chunks
 
@@ -763,9 +917,11 @@ def get_chunk_page_references(
     chunk_end,
     page_references,
 ):
+
     matched = []
 
     for page in page_references:
+
         overlaps = (
             chunk_start < page["end"]
             and chunk_end > page["start"]
@@ -785,6 +941,7 @@ def create_document_chunks(
     document,
     source_file,
 ):
+
     text, page_references = prepare_document_text(
         document
     )
@@ -805,6 +962,7 @@ def create_document_chunks(
     chunks = []
 
     for index, raw_chunk in enumerate(raw_chunks):
+
         references = get_chunk_page_references(
             raw_chunk["start"],
             raw_chunk["end"],
@@ -845,6 +1003,7 @@ def create_document_chunks(
         chunk_text = raw_chunk["text"]
 
         chunks.append({
+
             "chunk_id": chunk_id,
 
             "document_id": document_id,
@@ -886,7 +1045,12 @@ def create_document_chunks(
             "start_character": raw_chunk["start"],
 
             "end_character": raw_chunk["end"],
+
         })
+
+    print(
+        f"[VECTOR] Created {len(chunks)} document chunks."
+    )
 
     return chunks
 
@@ -896,6 +1060,7 @@ def create_document_chunks(
 # =========================================================
 
 def save_chunks(chunks, source_file):
+
     CHUNK_OUTPUT_DIR.mkdir(
         parents=True,
         exist_ok=True,
@@ -913,12 +1078,17 @@ def save_chunks(chunks, source_file):
         "w",
         encoding="utf-8",
     ) as file:
+
         json.dump(
             chunks,
             file,
             ensure_ascii=False,
             indent=2,
         )
+
+    print(
+        f"[VECTOR] Chunk JSON saved: {output_path}"
+    )
 
     return output_path
 
@@ -928,6 +1098,7 @@ def save_chunks(chunks, source_file):
 # =========================================================
 
 def get_document_key_prefix(document_id):
+
     safe_document_id = hashlib.sha256(
         str(document_id).encode("utf-8")
     ).hexdigest()[:20]
@@ -940,6 +1111,7 @@ def get_document_key_prefix(document_id):
 # =========================================================
 
 def delete_document_vectors(document_id):
+
     client = get_redis_client()
 
     prefix = get_document_key_prefix(
@@ -947,19 +1119,24 @@ def delete_document_vectors(document_id):
     )
 
     deleted_count = 0
+
     batch = []
 
     for key in client.scan_iter(
         match=f"{prefix}*",
         count=500,
     ):
+
         batch.append(key)
 
         if len(batch) >= 500:
+
             deleted_count += client.delete(*batch)
+
             batch.clear()
 
     if batch:
+
         deleted_count += client.delete(*batch)
 
     return deleted_count
@@ -970,7 +1147,9 @@ def delete_document_vectors(document_id):
 # =========================================================
 
 def metadata_to_redis(chunk):
+
     metadata = {
+
         "chunk_id": str(chunk["chunk_id"]),
 
         "document_id": str(chunk["document_id"]),
@@ -1002,6 +1181,7 @@ def metadata_to_redis(chunk):
         "character_count": int(
             chunk["character_count"]
         ),
+
     }
 
     for field in (
@@ -1009,6 +1189,7 @@ def metadata_to_redis(chunk):
         "start_page",
         "end_page",
     ):
+
         value = chunk.get(field)
 
         if value is not None:
@@ -1022,17 +1203,20 @@ def metadata_to_redis(chunk):
 # =========================================================
 
 def validate_embedding(embedding):
+
     embedding_array = np.asarray(
         embedding,
         dtype=np.float32,
     )
 
     if embedding_array.ndim != 1:
+
         raise ValueError(
             "Embedding must be a one-dimensional vector."
         )
 
     if embedding_array.size != MODEL_DIMENSION:
+
         raise ValueError(
             f"Invalid embedding dimension: "
             f"{embedding_array.size}. "
@@ -1040,6 +1224,7 @@ def validate_embedding(embedding):
         )
 
     if not np.all(np.isfinite(embedding_array)):
+
         raise ValueError(
             "Embedding contains NaN or infinite values."
         )
@@ -1055,10 +1240,12 @@ def store_embeddings(
     chunks,
     batch_size=BATCH_SIZE,
 ):
+
     if not chunks:
         return 0
 
     if batch_size < 1:
+
         raise ValueError(
             "batch_size must be at least 1."
         )
@@ -1073,16 +1260,26 @@ def store_embeddings(
     }
 
     if len(document_ids) != 1:
+
         raise ValueError(
             "All chunks must belong to the same document."
         )
 
     document_id = chunks[0]["document_id"]
 
-    # Prepare all embeddings before deleting existing vectors.
+    # Prepare all embeddings before deleting old vectors.
     prepared_batches = []
 
-    for start in range(0, len(chunks), batch_size):
+    print(
+        "[VECTOR] Preparing embeddings..."
+    )
+
+    for start in range(
+        0,
+        len(chunks),
+        batch_size,
+    ):
+
         batch = chunks[
             start:start + batch_size
         ]
@@ -1095,6 +1292,7 @@ def store_embeddings(
         embeddings = encode_texts(texts)
 
         if len(embeddings) != len(batch):
+
             raise ValueError(
                 "Embedding count does not match chunk count."
             )
@@ -1108,7 +1306,7 @@ def store_embeddings(
             (batch, validated_embeddings)
         )
 
-    # Only delete old data after successful embedding creation.
+    # Delete previous vectors only after successful embedding creation.
     deleted_count = delete_document_vectors(
         document_id
     )
@@ -1121,6 +1319,7 @@ def store_embeddings(
     stored_count = 0
 
     for batch, embeddings in prepared_batches:
+
         pipeline = client.pipeline(
             transaction=False
         )
@@ -1129,6 +1328,7 @@ def store_embeddings(
             batch,
             embeddings,
         ):
+
             key_prefix = get_document_key_prefix(
                 chunk["document_id"]
             )
@@ -1167,6 +1367,7 @@ def store_embeddings(
 # =========================================================
 
 def run_vector_pipeline(json_path):
+
     start_time = time.perf_counter()
 
     json_path = Path(json_path)
@@ -1186,6 +1387,7 @@ def run_vector_pipeline(json_path):
     )
 
     if not chunks:
+
         return {
             "status": "failed",
             "message": "No usable text chunks found.",
@@ -1206,6 +1408,7 @@ def run_vector_pipeline(json_path):
     elapsed = time.perf_counter() - start_time
 
     result = {
+
         "status": "success",
 
         "source_file": str(source_file),
@@ -1226,15 +1429,23 @@ def run_vector_pipeline(json_path):
 
         "chunk_overlap": CHUNK_OVERLAP,
 
+        "max_faq_size": MAX_FAQ_SIZE,
+
         "elapsed_seconds": round(elapsed, 2),
+
     }
 
-    print("\n========== VECTOR PIPELINE SUMMARY ==========")
+    print(
+        "\n========== VECTOR PIPELINE SUMMARY =========="
+    )
 
     for key, value in result.items():
+
         print(f"{key}: {value}")
 
-    print("==============================================\n")
+    print(
+        "==============================================\n"
+    )
 
     return result
 
@@ -1244,8 +1455,11 @@ def run_vector_pipeline(json_path):
 # =========================================================
 
 if __name__ == "__main__":
+
     parser = argparse.ArgumentParser(
-        description="Create and store PDF document embeddings."
+        description=(
+            "Create and store PDF document embeddings."
+        )
     )
 
     parser.add_argument(

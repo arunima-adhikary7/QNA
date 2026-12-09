@@ -210,43 +210,68 @@ def order_chunks_by_document(retrieved_chunks):
 # ============================================================
 # FAQ ANSWER EXTRACTION
 # ============================================================
-
 def extract_faq_candidates(chunk):
+    """
+    Extract FAQ answers without allowing the next FAQ question
+    to become part of the previous answer.
+
+    Handles Q. appearing at the beginning of a line OR inline.
+    """
 
     text = chunk.get("text", "")
 
     if not isinstance(text, str) or not text.strip():
         return []
 
-    answer_pattern = re.compile(
-        r"\b(?:Ans\.?|Answer)\s*[:.]?\s*",
-        flags=re.IGNORECASE
-    )
-
+    # Match FAQ question markers even when they appear inline.
     question_pattern = re.compile(
-        r"(?im)^\s*Q\s*[.:]\s*"
+        r"(?im)(?:^|\n)\s*Q\s*[.:]\s*|"
+        r"(?<![A-Za-z0-9])Q\s*[.:]\s*(?=\S)"
     )
 
-    answer_matches = list(answer_pattern.finditer(text))
+    answer_pattern = re.compile(
+        r"(?i)\b(?:Ans(?:wer)?\.?)\s*[:.]?\s*"
+    )
+
     question_matches = list(question_pattern.finditer(text))
+    answer_matches = list(answer_pattern.finditer(text))
 
     candidates = []
 
-    for index, match in enumerate(answer_matches):
+    for answer_match in answer_matches:
+        answer_start = answer_match.end()
 
-        answer_start = match.end()
+        # Find the closest question marker before this answer.
+        preceding_questions = [
+            q for q in question_matches
+            if q.start() < answer_match.start()
+        ]
 
-        if index + 1 < len(answer_matches):
-            answer_end = answer_matches[index + 1].start()
+        if not preceding_questions:
+            continue
+
+        question_match = preceding_questions[-1]
+        question_start = question_match.start()
+
+        # Find the next question AFTER this answer.
+        following_questions = [
+            q for q in question_matches
+            if q.start() >= answer_start
+        ]
+
+        if following_questions:
+            answer_end = following_questions[0].start()
         else:
             answer_end = len(text)
 
         raw_answer = text[answer_start:answer_end]
 
-        next_question = question_pattern.search(raw_answer)
-
-        if next_question:
-            raw_answer = raw_answer[:next_question.start()]
+        # Remove any remaining inline FAQ marker.
+        raw_answer = re.split(
+            r"(?i)(?<![A-Za-z0-9])Q\s*[.:]\s*(?=\S)",
+            raw_answer,
+            maxsplit=1
+        )[0]
 
         answer_text = re.sub(
             r"\s+",
@@ -254,39 +279,25 @@ def extract_faq_candidates(chunk):
             raw_answer
         ).strip()
 
-        # Repair known PDF column-reading artefact.
+        # Remove accidental leading punctuation.
         answer_text = re.sub(
-            r"\bvehicle\s+section\.\s*(?=should\b)",
-            "vehicle ",
-            answer_text,
-            flags=re.IGNORECASE
-        )
-
-        answer_text = re.sub(
-            r"\s+",
-            " ",
+            r"^[\s:;,.]+",
+            "",
             answer_text
         ).strip()
 
         if not answer_text:
             continue
 
-        preceding_questions = [
-            q for q in question_matches
-            if q.start() < match.start()
-        ]
-
-        if preceding_questions:
-            question_start = preceding_questions[-1].start()
-        else:
-            question_start = max(
-                0,
-                match.start() - FAQ_QUESTION_LOOKBACK
-            )
-
         question_fragment = text[
-            question_start:match.start()
+            question_start:answer_match.start()
         ].strip()
+
+        question_fragment = re.sub(
+            r"\s+",
+            " ",
+            question_fragment
+        ).strip()
 
         candidates.append({
             "question_fragment": question_fragment,
@@ -295,19 +306,18 @@ def extract_faq_candidates(chunk):
         })
 
     return candidates
-
-
 # ============================================================
 # FAQ MATCHING SCORE
 # ============================================================
-
 def score_faq_candidate(question, candidate):
 
     query_terms = meaningful_terms(question)
 
-    question_terms = meaningful_terms(
-        candidate.get("question_fragment", "")
+    question_fragment = candidate.get(
+        "question_fragment", ""
     )
+
+    question_terms = meaningful_terms(question_fragment)
 
     if not query_terms or not question_terms:
         return 0.0, 0
@@ -318,7 +328,6 @@ def score_faq_candidate(question, candidate):
     overlap = match_count / len(query_terms)
 
     return overlap, match_count
-
 
 # ============================================================
 # SPLIT FAQ ANSWER RECOVERY
@@ -531,13 +540,9 @@ def find_previous_owner_answer(retrieved_chunks):
 # ============================================================
 # FIND MATCHING FAQ
 # ============================================================
-
 def find_matching_faq_answer(question, retrieved_chunks):
 
-    # --------------------------------------------------------
-    # SPECIAL FAQ: PREVIOUS OWNER'S INSURANCE
-    # --------------------------------------------------------
-
+    # Special FAQ: previous owner's insurance.
     if is_previous_owner_insurance_question(question):
 
         print(
@@ -551,7 +556,7 @@ def find_matching_faq_answer(question, retrieved_chunks):
 
         print(
             "[FAQ] Correct answer was not retrieved. "
-            "Generic FAQ matching is disabled for this question."
+            "Generic FAQ matching is disabled."
         )
 
         return {
@@ -560,10 +565,6 @@ def find_matching_faq_answer(question, retrieved_chunks):
             "_continuation_chunk": None,
             "_target_previous_owner": True,
         }
-
-    # --------------------------------------------------------
-    # NORMAL FAQ MATCHING
-    # --------------------------------------------------------
 
     candidates = []
 
@@ -576,9 +577,11 @@ def find_matching_faq_answer(question, retrieved_chunks):
                 candidate
             )
 
+            # Require at least two meaningful matching terms.
             if match_count < FAQ_MIN_QUERY_MATCHES:
                 continue
 
+            # Reject weak matches.
             if overlap < FAQ_MIN_QUERY_OVERLAP:
                 continue
 
@@ -605,17 +608,38 @@ def find_matching_faq_answer(question, retrieved_chunks):
     for index, candidate in enumerate(candidates, start=1):
 
         print(f"\nCandidate {index}")
-        print("Chunk:", candidate["chunk"].get("chunk_index"))
-        print("Overlap:", round(candidate["overlap"], 3))
-        print("Matching terms:", candidate["match_count"])
-        print("Question:", candidate["question_fragment"][-400:])
-        print("Answer:", candidate["answer"])
+        print(
+            "Chunk:",
+            candidate["chunk"].get("chunk_index")
+        )
+        print(
+            "Overlap:",
+            round(candidate["overlap"], 3)
+        )
+        print(
+            "Matching terms:",
+            candidate["match_count"]
+        )
+        print(
+            "Question:",
+            candidate["question_fragment"]
+        )
+        print(
+            "Answer:",
+            candidate["answer"]
+        )
 
     print("\n==========================================\n")
 
-    return candidates[0]
+    best_candidate = candidates[0]
 
+    print("[FAQ] Selected FAQ question:")
+    print(best_candidate["question_fragment"])
 
+    print("[FAQ] Selected FAQ answer:")
+    print(best_candidate["answer"])
+
+    return best_candidate
 # ============================================================
 # BUILD DOCUMENT CONTEXT
 # ============================================================
