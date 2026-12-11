@@ -1,28 +1,38 @@
 
 import { useEffect, useRef, useState } from "react";
-import type { FormEvent, MouseEvent } from "react";
+import type {
+  DragEvent,
+  FormEvent,
+  KeyboardEvent,
+  MouseEvent,
+} from "react";
+
 import ReactMarkdown from "react-markdown";
 import remarkGfm from "remark-gfm";
 
 import {
   AlertCircle,
+  ArrowRight,
+  ArrowUp,
+  BookOpen,
   Bot,
+  Brain,
+  Check,
   CheckCircle2,
+  Cpu,
   Database,
   FileText,
+  Layers,
   Loader2,
   Menu,
   MessageSquare,
   Plus,
   Search,
-  Send,
   Sparkles,
   Trash2,
-  Upload,
+  UploadCloud,
   User,
   X,
-  Brain,
-  Settings2,
 } from "lucide-react";
 
 import {
@@ -41,15 +51,21 @@ import {
 export default function App() {
   const fileInputRef = useRef<HTMLInputElement>(null);
   const messagesEndRef = useRef<HTMLDivElement>(null);
+  const textareaRef = useRef<HTMLTextAreaElement>(null);
 
   const initializationRef = useRef(false);
   const activeIdRef = useRef("");
   const interactionVersionRef = useRef(0);
 
   const [file, setFile] = useState<File | null>(null);
+  const [extracted, setExtracted] = useState(false);
   const [vectorized, setVectorized] = useState(false);
-  const [processing, setProcessing] = useState("");
 
+  const [processing, setProcessing] = useState<
+    "" | "extract" | "vectorize"
+  >("");
+
+  const [isDragging, setIsDragging] = useState(false);
   const [error, setError] = useState("");
 
   const [conversations, setConversations] = useState<Conversation[]>([]);
@@ -63,25 +79,27 @@ export default function App() {
   const [search, setSearch] = useState("");
   const [deletingId, setDeletingId] = useState("");
 
-  // NEW: Answer engine selection
   const [answerMode, setAnswerMode] = useState<AnswerMode>("llm");
+  const [requestMode, setRequestMode] = useState<AnswerMode>("llm");
+
+  // =====================================================
+  // HELPERS
+  // =====================================================
 
   const setCurrentChat = (id: string) => {
     activeIdRef.current = id;
     setActiveId(id);
   };
 
-  const activeChat = conversations.find((chat) => chat.id === activeId);
+  const activeChat = conversations.find(
+    (chat) => chat.id === activeId
+  );
 
   const filteredChats = conversations.filter((chat) =>
     (chat.title || "New chat")
       .toLowerCase()
       .includes(search.toLowerCase())
   );
-
-  // -----------------------------------------------------
-  // ERROR HANDLING
-  // -----------------------------------------------------
 
   const getError = (err: unknown): string => {
     if (typeof err === "object" && err !== null && "response" in err) {
@@ -101,12 +119,76 @@ export default function App() {
       if (detail) return JSON.stringify(detail);
     }
 
-    return err instanceof Error ? err.message : "Something went wrong.";
+    return err instanceof Error
+      ? err.message
+      : "Something went wrong.";
   };
 
-  // -----------------------------------------------------
+  const getEngineLabel = (
+    mode?: AnswerMode | null
+  ): string => {
+    switch (mode) {
+      case "llm":
+        return "Ollama";
+
+      case "rule_based":
+        return "Rule-Based QA";
+
+      case "tfidf":
+        return "TF-IDF + Cosine Similarity";
+
+      default:
+        return "Mode unavailable";
+    }
+  };
+
+  const getEngineBadgeClass = (
+    mode?: AnswerMode | null
+  ): string => {
+    if (mode === "llm") {
+      return "border-[#d8c8b6] bg-[#fffdf9] text-[#9c4a27]";
+    }
+
+    if (mode === "rule_based") {
+      return "border-[#b5cfb0] bg-[#e6f2e3] text-[#2f5e2a]";
+    }
+
+    if (mode === "tfidf") {
+      return "border-[#c7c2e5] bg-[#eeecfa] text-[#51458a]";
+    }
+
+    return "border-[#d6c7b6] bg-[#f2e8dc] text-[#756254]";
+  };
+
+  const getModeDescription = (mode: AnswerMode): string => {
+    switch (mode) {
+      case "llm":
+        return "Ollama generative synthesis over retrieved chunks";
+
+      case "rule_based":
+        return "Deterministic Python keyword & sentence extraction";
+
+      case "tfidf":
+        return "TF-IDF vectorization and cosine similarity over Redis chunks";
+    }
+  };
+
+  const getLoadingMessage = (mode: AnswerMode): string => {
+    switch (mode) {
+      case "llm":
+        return "Synthesizing grounded response...";
+
+      case "rule_based":
+        return "Extracting matching passages...";
+
+      case "tfidf":
+        return "Searching document with TF-IDF similarity...";
+    }
+  };
+
+  // =====================================================
   // INITIAL CONVERSATION LOADING
-  // -----------------------------------------------------
+  // =====================================================
 
   useEffect(() => {
     if (initializationRef.current) return;
@@ -152,7 +234,10 @@ export default function App() {
               );
             }
           } catch (detailError) {
-            console.error("Could not load initial chat:", detailError);
+            console.error(
+              "Could not load initial chat:",
+              detailError
+            );
           }
         } else {
           const newChat = await createConversation("New chat");
@@ -173,9 +258,9 @@ export default function App() {
     void loadChats();
   }, []);
 
-  // -----------------------------------------------------
+  // =====================================================
   // AUTO SCROLL
-  // -----------------------------------------------------
+  // =====================================================
 
   useEffect(() => {
     messagesEndRef.current?.scrollIntoView({
@@ -183,9 +268,22 @@ export default function App() {
     });
   }, [messages, chatLoading]);
 
-  // -----------------------------------------------------
+  // =====================================================
+  // AUTO RESIZE TEXTAREA
+  // =====================================================
+
+  useEffect(() => {
+    const el = textareaRef.current;
+
+    if (!el) return;
+
+    el.style.height = "auto";
+    el.style.height = `${Math.min(el.scrollHeight, 140)}px`;
+  }, [question]);
+
+  // =====================================================
   // PDF SELECTION
-  // -----------------------------------------------------
+  // =====================================================
 
   const handleFileChange = (selected?: File) => {
     if (!selected) return;
@@ -194,18 +292,39 @@ export default function App() {
       selected.type !== "application/pdf" &&
       !selected.name.toLowerCase().endsWith(".pdf")
     ) {
-      setError("Please select a valid PDF file.");
+      setError("Please select a valid PDF document.");
       return;
     }
 
     setFile(selected);
+    setExtracted(false);
     setVectorized(false);
     setError("");
   };
 
-  // -----------------------------------------------------
+  const handleDrop = (e: DragEvent<HTMLDivElement>) => {
+    e.preventDefault();
+
+    setIsDragging(false);
+
+    const droppedFile = e.dataTransfer.files?.[0];
+
+    handleFileChange(droppedFile);
+  };
+
+  const handleClearFile = () => {
+    setFile(null);
+    setExtracted(false);
+    setVectorized(false);
+
+    if (fileInputRef.current) {
+      fileInputRef.current.value = "";
+    }
+  };
+
+  // =====================================================
   // PDF EXTRACTION
-  // -----------------------------------------------------
+  // =====================================================
 
   const handleExtract = async () => {
     if (!file) {
@@ -219,6 +338,7 @@ export default function App() {
 
       await extractFull(file);
 
+      setExtracted(true);
       setVectorized(false);
     } catch (err) {
       setError(getError(err));
@@ -227,9 +347,9 @@ export default function App() {
     }
   };
 
-  // -----------------------------------------------------
-  // VECTORIZE
-  // -----------------------------------------------------
+  // =====================================================
+  // VECTORIZATION
+  // =====================================================
 
   const handleVectorize = async () => {
     if (!file) {
@@ -241,8 +361,7 @@ export default function App() {
       setProcessing("vectorize");
       setError("");
 
-      const result = await vectorize();
-      console.log("VECTORIZE RESPONSE:", result);
+      await vectorize();
 
       setVectorized(true);
     } catch (err) {
@@ -252,21 +371,25 @@ export default function App() {
     }
   };
 
-  // -----------------------------------------------------
+  // =====================================================
   // CREATE NEW CHAT
-  // -----------------------------------------------------
+  // =====================================================
 
   const handleNewChat = async () => {
     if (chatLoading) return;
 
     try {
       setError("");
+
       interactionVersionRef.current++;
 
       const newChat = await createConversation("New chat");
 
       setConversations((previous) =>
-        [newChat, ...previous.filter((chat) => chat.id !== newChat.id)].slice(0, 7)
+        [
+          newChat,
+          ...previous.filter((chat) => chat.id !== newChat.id),
+        ].slice(0, 7)
       );
 
       setCurrentChat(newChat.id);
@@ -278,14 +401,15 @@ export default function App() {
     }
   };
 
-  // -----------------------------------------------------
+  // =====================================================
   // SELECT PREVIOUS CHAT
-  // -----------------------------------------------------
+  // =====================================================
 
   const handleSelectChat = async (conversationId: string) => {
     if (!conversationId) return;
 
     interactionVersionRef.current++;
+
     const thisVersion = interactionVersionRef.current;
 
     setCurrentChat(conversationId);
@@ -327,9 +451,9 @@ export default function App() {
     }
   };
 
-  // -----------------------------------------------------
+  // =====================================================
   // DELETE CHAT
-  // -----------------------------------------------------
+  // =====================================================
 
   const handleDeleteChat = async (
     event: MouseEvent<HTMLButtonElement>,
@@ -339,7 +463,7 @@ export default function App() {
 
     if (deletingId || chatLoading) return;
 
-    if (!window.confirm("Are you sure you want to delete this conversation?")) {
+    if (!window.confirm("Delete this conversation permanently?")) {
       return;
     }
 
@@ -349,7 +473,10 @@ export default function App() {
 
       await deleteConversation(id);
 
-      const remaining = conversations.filter((chat) => chat.id !== id);
+      const remaining = conversations.filter(
+        (chat) => chat.id !== id
+      );
+
       setConversations(remaining);
 
       if (activeIdRef.current === id) {
@@ -386,16 +513,20 @@ export default function App() {
     }
   };
 
-  // -----------------------------------------------------
+  // =====================================================
   // ASK QUESTION
-  // -----------------------------------------------------
+  // =====================================================
 
-  const handleAsk = async (event?: FormEvent<HTMLFormElement>) => {
+  const handleAsk = async (
+    event?: FormEvent<HTMLFormElement>
+  ) => {
     event?.preventDefault();
 
     const currentQuestion = question.trim();
 
     if (!currentQuestion || chatLoading) return;
+
+    const requestedMode = answerMode;
 
     try {
       setError("");
@@ -424,49 +555,67 @@ export default function App() {
         created_at: new Date().toISOString(),
       };
 
-      setMessages((previous) => [...previous, userMessage]);
+      setMessages((previous) => [
+        ...previous,
+        userMessage,
+      ]);
+
       setQuestion("");
+      setRequestMode(requestedMode);
       setChatLoading(true);
 
-      // NEW: Send selected answer mode to the backend
       const response = await askQuestion(
         currentQuestion,
         conversationId,
-        answerMode
+        requestedMode
       );
-
-      console.log("QUESTION:", currentQuestion);
-      console.log("CONVERSATION ID:", conversationId);
-      console.log("ANSWER MODE:", answerMode);
-      console.log("BACKEND RESPONSE:", response);
 
       const answer = response.answer;
 
-      if (typeof answer !== "string" || !answer.trim()) {
-        throw new Error("The backend returned an empty answer.");
+      if (
+        typeof answer !== "string" ||
+        !answer.trim()
+      ) {
+        throw new Error(
+          "The backend returned an empty answer."
+        );
       }
+
+      // Accept all three backend modes.
+      const actualMode: AnswerMode =
+        response.answer_mode === "llm" ||
+        response.answer_mode === "rule_based" ||
+        response.answer_mode === "tfidf"
+          ? response.answer_mode
+          : requestedMode;
 
       const assistantMessage: ChatMessage = {
         role: "assistant",
         content: answer,
         created_at: new Date().toISOString(),
+        answer_mode: actualMode,
+        engine:
+          response.engine ?? getEngineLabel(actualMode),
       };
 
       if (
         activeIdRef.current === conversationId &&
         interactionVersionRef.current === requestVersion
       ) {
-        setMessages((previous) => [...previous, assistantMessage]);
+        setMessages((previous) => [
+          ...previous,
+          assistantMessage,
+        ]);
       }
 
-      const currentChat = conversations.find(
+      const existingChat = conversations.find(
         (chat) => chat.id === conversationId
       );
 
       const title =
-        !currentChat || currentChat.title === "New chat"
-          ? currentQuestion.slice(0, 45)
-          : currentChat.title;
+        !existingChat || existingChat.title === "New chat"
+          ? currentQuestion.slice(0, 48)
+          : existingChat.title;
 
       setConversations((previous) =>
         previous.map((chat) =>
@@ -480,6 +629,7 @@ export default function App() {
         )
       );
 
+      // Refresh persisted conversation history.
       void getConversation(conversationId)
         .then((updated) => {
           setConversations((previous) =>
@@ -489,9 +639,31 @@ export default function App() {
                 : chat
             )
           );
+
+          if (
+            activeIdRef.current === conversationId &&
+            interactionVersionRef.current === requestVersion
+          ) {
+            setMessages((previous) => {
+              const hasPersistedAnswer = updated.messages?.some(
+                (message) =>
+                  message.role === "assistant" &&
+                  message.content === answer
+              );
+
+              if (hasPersistedAnswer) {
+                return updated.messages;
+              }
+
+              return previous;
+            });
+          }
         })
         .catch((historyError) => {
-          console.warn("History refresh failed:", historyError);
+          console.warn(
+            "History refresh failed:",
+            historyError
+          );
         });
     } catch (err) {
       setError(getError(err));
@@ -500,473 +672,757 @@ export default function App() {
     }
   };
 
-  // -----------------------------------------------------
+  // =====================================================
+  // ENTER TO SEND
+  // =====================================================
+
+  const handleKeyDown = (
+    e: KeyboardEvent<HTMLTextAreaElement>
+  ) => {
+    if (e.key === "Enter" && !e.shiftKey) {
+      e.preventDefault();
+      void handleAsk();
+    }
+  };
+
+  // =====================================================
   // UI
-  // -----------------------------------------------------
+  // =====================================================
 
   return (
-    <div className="flex h-screen overflow-hidden bg-[#f7f9f8] text-slate-800">
+    <div className="flex h-screen overflow-hidden bg-[#ece3d6] text-[#1f1411] antialiased selection:bg-[#9c4a27]/20 selection:text-[#1f1411]">
+
+      {/* MOBILE OVERLAY */}
 
       {sidebarOpen && (
         <div
           onClick={() => setSidebarOpen(false)}
-          className="fixed inset-0 z-30 bg-black/30 lg:hidden"
+          className="fixed inset-0 z-30 bg-[#140c0a]/60 backdrop-blur-xs lg:hidden"
         />
       )}
 
       {/* SIDEBAR */}
 
       <aside
-        className={`fixed inset-y-0 left-0 z-40 flex w-[285px] flex-col border-r border-slate-200 bg-white transition-transform lg:static lg:translate-x-0 ${
+        className={`fixed inset-y-0 left-0 z-40 flex w-[290px] flex-col border-r border-[#33221d] bg-[#1e1310] text-[#f5ede4] shadow-2xl transition-transform duration-300 ease-out lg:static lg:translate-x-0 lg:shadow-none ${
           sidebarOpen ? "translate-x-0" : "-translate-x-full"
         }`}
       >
-        <div className="flex h-[75px] items-center gap-3 border-b px-5">
-          <div className="flex h-10 w-10 items-center justify-center rounded-xl bg-emerald-600 text-white">
-            <FileText size={22} />
+        <div className="flex h-[72px] items-center gap-3.5 border-b border-[#2f1f1a] px-6">
+          <div className="flex h-10 w-10 items-center justify-center rounded-xl bg-gradient-to-br from-[#c87d55] to-[#8f4726] text-white shadow-md shadow-black/30">
+            <BookOpen size={19} strokeWidth={2.2} />
           </div>
 
-          <div>
-            <h1 className="text-lg font-bold text-slate-900">DocuMind</h1>
-            <p className="text-[11px] text-slate-400">
-              Your PDF knowledge space
+          <div className="min-w-0">
+            <div className="flex items-center gap-2">
+              <h1 className="text-[17px] font-bold tracking-tight text-[#fffaf5]">
+                DocuMind
+              </h1>
+
+              <span className="rounded-md border border-[#4a332b] bg-[#2c1d18] px-1.5 py-0.5 text-[9px] font-bold uppercase tracking-wider text-[#e0a985]">
+                Studio
+              </span>
+            </div>
+
+            <p className="text-[11px] font-medium text-[#9e897b]">
+              Semantic Research Workspace
             </p>
           </div>
 
           <button
             onClick={() => setSidebarOpen(false)}
-            className="ml-auto lg:hidden"
+            className="ml-auto rounded-lg p-1.5 text-[#a89385] transition hover:bg-[#2d1e19] hover:text-white lg:hidden"
+            aria-label="Close sidebar"
           >
-            <X size={19} />
+            <X size={18} />
           </button>
         </div>
 
-        <div className="p-4">
+        {/* NEW CHAT AND SEARCH */}
+
+        <div className="space-y-4 p-4">
           <button
             onClick={handleNewChat}
             disabled={chatLoading}
-            className="flex w-full items-center justify-center gap-2 rounded-xl bg-emerald-600 px-4 py-3 text-sm font-semibold text-white hover:bg-emerald-700 disabled:opacity-50"
+            className="group flex w-full items-center justify-center gap-2 rounded-xl bg-[#b85d34] px-4 py-2.5 text-xs font-semibold tracking-wide text-white shadow-md shadow-black/25 transition-all hover:bg-[#cc6b3f] active:scale-[0.99] disabled:opacity-50"
           >
-            <Plus size={18} />
-            New Chat
+            <Plus
+              size={16}
+              className="transition-transform duration-200 group-hover:rotate-90"
+            />
+            New Research Thread
           </button>
 
-          <div className="mt-5 flex items-center justify-between">
-            <p className="text-[11px] font-bold uppercase tracking-wider text-slate-400">
-              Recent conversations
-            </p>
-            <span className="rounded-full bg-emerald-50 px-2 py-1 text-xs font-semibold text-emerald-700">
-              {conversations.length}/7
-            </span>
-          </div>
-
-          <div className="relative mt-3">
+          <div className="relative">
             <Search
-              size={15}
-              className="absolute left-3 top-1/2 -translate-y-1/2 text-slate-400"
+              size={14}
+              className="pointer-events-none absolute left-3 top-1/2 -translate-y-1/2 text-[#8c7769]"
             />
+
             <input
               value={search}
               onChange={(e) => setSearch(e.target.value)}
-              placeholder="Search conversations"
-              className="w-full rounded-lg border bg-slate-50 py-2 pl-9 pr-3 text-xs outline-none focus:border-emerald-400"
+              placeholder="Filter threads..."
+              className="w-full rounded-xl border border-[#36241e] bg-[#281a16] py-2 pl-9 pr-3 text-xs text-[#f5ede4] outline-none transition placeholder:text-[#7d685b] focus:border-[#b85d34] focus:bg-[#2e1e19] focus:ring-2 focus:ring-[#b85d34]/20"
             />
+          </div>
+
+          <div className="flex items-center justify-between px-1 pt-1">
+            <span className="text-[10px] font-bold uppercase tracking-[0.09em] text-[#8c7769]">
+              Recent Threads
+            </span>
+
+            <span className="rounded-md border border-[#36241e] bg-[#281a16] px-2 py-0.5 font-mono text-[10px] font-semibold text-[#d4a373]">
+              {conversations.length} / 7
+            </span>
           </div>
         </div>
 
+        {/* CONVERSATION LIST */}
+
         <div className="flex-1 space-y-1 overflow-y-auto px-3 pb-4">
           {historyLoading && conversations.length === 0 ? (
-            <div className="flex justify-center py-8 text-xs text-slate-400">
-              <Loader2 className="mr-2 animate-spin" size={15} />
-              Loading chats...
+            <div className="flex items-center justify-center py-10 text-xs text-[#8c7769]">
+              <Loader2 className="mr-2 animate-spin" size={14} />
+              Loading workspace...
             </div>
           ) : filteredChats.length === 0 ? (
-            <p className="py-8 text-center text-xs text-slate-400">
-              No conversations found.
-            </p>
+            <div className="rounded-xl border border-dashed border-[#36241e] px-4 py-8 text-center">
+              <p className="text-xs font-medium text-[#a89385]">
+                No matching threads
+              </p>
+
+              <p className="mt-1 text-[11px] text-[#7d685b]">
+                Start a new thread above
+              </p>
+            </div>
           ) : (
-            filteredChats.map((chat) => (
-              <div
-                key={chat.id}
-                onClick={() => handleSelectChat(chat.id)}
-                className={`group flex cursor-pointer items-center gap-2 rounded-xl px-3 py-3 ${
-                  activeId === chat.id
-                    ? "bg-emerald-50 text-emerald-800"
-                    : "text-slate-600 hover:bg-slate-50"
-                }`}
-              >
-                <MessageSquare size={16} className="shrink-0 text-emerald-600" />
+            filteredChats.map((chat) => {
+              const isActive = activeId === chat.id;
 
-                <div className="min-w-0 flex-1">
-                  <p className="truncate text-xs font-semibold">
-                    {chat.title || "New chat"}
-                  </p>
-                  <p className="mt-1 text-[10px] text-slate-400">
-                    {chat.messages?.length || 0} messages
-                  </p>
-                </div>
-
-                <button
-                  onClick={(event) => handleDeleteChat(event, chat.id)}
-                  disabled={deletingId === chat.id || chatLoading}
-                  className="rounded-md p-1.5 text-slate-300 opacity-0 hover:bg-red-50 hover:text-red-600 group-hover:opacity-100"
-                  title="Delete chat"
+              return (
+                <div
+                  key={chat.id}
+                  onClick={() => void handleSelectChat(chat.id)}
+                  className={`group relative flex cursor-pointer items-center gap-3 rounded-xl px-3 py-2.5 transition-all ${
+                    isActive
+                      ? "bg-[#33221c] text-[#fffaf5] shadow-sm ring-1 ring-[#4d352c]"
+                      : "text-[#b8a496] hover:bg-[#281a16] hover:text-[#f5ede4]"
+                  }`}
                 >
-                  {deletingId === chat.id ? (
-                    <Loader2 size={14} className="animate-spin" />
-                  ) : (
-                    <Trash2 size={14} />
+                  {isActive && (
+                    <span className="absolute bottom-2.5 left-0 top-2.5 w-1 rounded-r-full bg-[#d4845a]" />
                   )}
-                </button>
-              </div>
-            ))
+
+                  <MessageSquare
+                    size={15}
+                    className={`shrink-0 ${
+                      isActive
+                        ? "text-[#e09a72]"
+                        : "text-[#7d685b]"
+                    }`}
+                  />
+
+                  <div className="min-w-0 flex-1">
+                    <p className="truncate text-xs font-semibold leading-snug">
+                      {chat.title || "New chat"}
+                    </p>
+
+                    <p className="mt-0.5 text-[10px] text-[#8c7769]">
+                      {chat.messages?.length || 0}{" "}
+                      {(chat.messages?.length || 0) === 1
+                        ? "exchange"
+                        : "exchanges"}
+                    </p>
+                  </div>
+
+                  <button
+                    onClick={(event) =>
+                      void handleDeleteChat(event, chat.id)
+                    }
+                    disabled={
+                      deletingId === chat.id || chatLoading
+                    }
+                    className="rounded-lg p-1.5 text-[#8c7769] opacity-0 transition hover:bg-red-950/80 hover:text-red-400 group-hover:opacity-100"
+                    title="Delete thread"
+                  >
+                    {deletingId === chat.id ? (
+                      <Loader2
+                        size={13}
+                        className="animate-spin"
+                      />
+                    ) : (
+                      <Trash2 size={13} />
+                    )}
+                  </button>
+                </div>
+              );
+            })
           )}
         </div>
 
-        <div className="border-t p-4">
-          <div className="flex items-center gap-3 rounded-xl bg-slate-50 p-3">
-            <Sparkles className="text-emerald-600" size={20} />
-            <div>
-              <p className="text-xs font-semibold">Private workspace</p>
-              <p className="text-[10px] text-slate-400">Conversation history</p>
+        {/* SIDEBAR FOOTER */}
+
+        <div className="border-t border-[#2f1f1a] p-4">
+          <div className="flex items-center gap-3 rounded-xl border border-[#382620] bg-[#261814] p-3">
+            <div className="flex h-8 w-8 shrink-0 items-center justify-center rounded-lg bg-[#382620] text-[#e09a72]">
+              <Layers size={15} />
             </div>
-            <CheckCircle2 size={17} className="ml-auto text-emerald-500" />
+
+            <div className="min-w-0 flex-1">
+              <p className="truncate text-xs font-semibold text-[#f5ede4]">
+                Local RAG Pipeline
+              </p>
+
+              <p className="truncate font-mono text-[10px] text-[#8c7769]">
+                all-MiniLM-L6-v2
+              </p>
+            </div>
+
+            <CheckCircle2
+              size={15}
+              className="shrink-0 text-[#6da365]"
+            />
           </div>
         </div>
       </aside>
 
-      {/* MAIN CONTENT */}
+      {/* MAIN WORKSPACE */}
 
       <main className="flex min-w-0 flex-1 flex-col">
-        <header className="flex h-[75px] shrink-0 items-center gap-3 border-b bg-white px-5 sm:px-7">
-          <button
-            onClick={() => setSidebarOpen(true)}
-            className="text-slate-500 lg:hidden"
-          >
-            <Menu size={21} />
-          </button>
 
-          <div className="min-w-0">
-            <h2 className="truncate text-sm font-bold text-slate-900">
-              {activeChat?.title || "New conversation"}
-            </h2>
-            <p className="text-[11px] text-slate-400">
-              Chat with your documents
-            </p>
+        {/* TOP HEADER */}
+
+        <header className="sticky top-0 z-20 flex h-[72px] shrink-0 items-center justify-between gap-4 border-b border-[#d6c7b6] bg-[#f7f1e8]/95 px-5 backdrop-blur-md sm:px-8">
+          <div className="flex min-w-0 items-center gap-3">
+            <button
+              onClick={() => setSidebarOpen(true)}
+              className="rounded-xl border border-[#cfc0ae] bg-[#fffdf9] p-2 text-[#3e2723] shadow-2xs transition hover:bg-[#efe6da] lg:hidden"
+              aria-label="Open menu"
+            >
+              <Menu size={18} />
+            </button>
+
+            <div className="min-w-0">
+              <h2 className="truncate text-[15px] font-bold tracking-tight text-[#1f1411]">
+                {activeChat?.title || "New research thread"}
+              </h2>
+
+              <p className="truncate text-[11px] font-medium text-[#756254]">
+                Grounded document synthesis &amp; retrieval
+              </p>
+            </div>
           </div>
 
-          <div className="ml-auto flex items-center gap-2 rounded-full bg-emerald-50 px-3 py-2 text-[11px] text-emerald-700">
-            <span className="h-2 w-2 rounded-full bg-emerald-500" />
-            API Connected
+          <div className="flex shrink-0 items-center gap-2.5">
+            {file && (
+              <div className="hidden items-center gap-2 rounded-full border border-[#cfc0ae] bg-[#fffdf9] px-3.5 py-1.5 text-[11px] font-semibold text-[#3e2723] shadow-2xs sm:flex">
+                <FileText
+                  size={13}
+                  className="text-[#9c4a27]"
+                />
+
+                <span className="max-w-[160px] truncate">
+                  {file.name}
+                </span>
+
+                <span
+                  className={`h-2 w-2 rounded-full ${
+                    vectorized
+                      ? "bg-[#3d7a37]"
+                      : extracted
+                        ? "bg-amber-600"
+                        : "bg-[#9c8978]"
+                  }`}
+                />
+              </div>
+            )}
+
+            <div className="flex items-center gap-2 rounded-full border border-[#c8d6c3] bg-[#edf4ea] px-3.5 py-1.5 text-[11px] font-bold text-[#2f5e2a] shadow-2xs">
+              <span className="relative flex h-2 w-2">
+                <span className="absolute inline-flex h-full w-full animate-ping rounded-full bg-[#3d7a37] opacity-65" />
+                <span className="relative inline-flex h-2 w-2 rounded-full bg-[#3d7a37]" />
+              </span>
+
+              Engine Ready
+            </div>
           </div>
         </header>
 
+        {/* SCROLLABLE BODY */}
+
         <div className="flex-1 overflow-y-auto">
-          <div className="mx-auto max-w-6xl space-y-5 p-4 sm:p-7">
+          <div className="mx-auto flex max-w-5xl flex-col gap-5 p-4 sm:p-7">
 
-            {/* PDF UPLOAD AND VECTOR DATABASE */}
+            {/* ERROR BANNER */}
 
-            <section className="grid gap-4 md:grid-cols-2">
-              <div className="rounded-2xl border bg-white p-5 shadow-sm">
-                <div className="mb-4 flex items-center gap-3">
-                  <div className="rounded-xl bg-emerald-50 p-3 text-emerald-700">
-                    <Upload size={20} />
-                  </div>
-                  <div>
-                    <h3 className="text-sm font-bold">Upload Document</h3>
-                    <p className="text-[11px] text-slate-400">Select your PDF file</p>
-                  </div>
-                </div>
+            {error && (
+              <div className="flex items-center justify-between gap-3 rounded-2xl border border-red-300 bg-red-50 px-4 py-3 text-xs text-red-900 shadow-sm">
+                <div className="flex items-center gap-2.5">
+                  <AlertCircle
+                    size={16}
+                    className="shrink-0 text-red-600"
+                  />
 
-                <input
-                  ref={fileInputRef}
-                  type="file"
-                  accept=".pdf,application/pdf"
-                  className="hidden"
-                  onChange={(e) => handleFileChange(e.target.files?.[0])}
-                />
-
-                {!file ? (
-                  <button
-                    onClick={() => fileInputRef.current?.click()}
-                    className="flex min-h-[110px] w-full flex-col items-center justify-center rounded-xl border-2 border-dashed border-slate-200 bg-slate-50 hover:border-emerald-400"
-                  >
-                    <FileText size={25} className="mb-2 text-emerald-600" />
-                    <span className="text-xs font-semibold">Choose PDF file</span>
-                    <span className="mt-1 text-[10px] text-slate-400">
-                      Only PDF documents
-                    </span>
-                  </button>
-                ) : (
-                  <div className="flex items-center gap-3 rounded-xl border border-emerald-100 bg-emerald-50 p-3">
-                    <FileText size={22} className="text-emerald-600" />
-                    <div className="min-w-0 flex-1">
-                      <p className="truncate text-xs font-semibold">{file.name}</p>
-                      <p className="text-[10px] text-slate-500">
-                        {(file.size / 1024 / 1024).toFixed(2)} MB
-                      </p>
-                    </div>
-                    <button
-                      onClick={() => {
-                        setFile(null);
-                        setVectorized(false);
-                        if (fileInputRef.current) fileInputRef.current.value = "";
-                      }}
-                    >
-                      <X size={17} />
-                    </button>
-                  </div>
-                )}
-
-                {file && (
-                  <button
-                    onClick={handleExtract}
-                    disabled={!!processing}
-                    className="mt-3 flex w-full items-center justify-center gap-2 rounded-xl bg-slate-900 px-4 py-3 text-xs font-semibold text-white hover:bg-slate-800 disabled:opacity-50"
-                  >
-                    {processing === "extract" ? (
-                      <Loader2 size={15} className="animate-spin" />
-                    ) : (
-                      <FileText size={15} />
-                    )}
-                    Extract PDF Content
-                  </button>
-                )}
-              </div>
-
-              <div className="rounded-2xl border bg-white p-5 shadow-sm">
-                <div className="mb-4 flex items-center gap-3">
-                  <div className="rounded-xl bg-violet-50 p-3 text-violet-700">
-                    <Database size={20} />
-                  </div>
-                  <div>
-                    <h3 className="text-sm font-bold">Vector Database</h3>
-                    <p className="text-[11px] text-slate-400">
-                      Prepare document for semantic search
-                    </p>
-                  </div>
-                </div>
-
-                <div className="rounded-xl bg-violet-50 p-4">
-                  <div className="flex items-center justify-between">
-                    <div>
-                      <p className="text-xs font-semibold">Create Embeddings</p>
-                      <p className="mt-1 text-[10px] text-slate-500">
-                        all-MiniLM-L6-v2
-                      </p>
-                    </div>
-                    <span
-                      className={`rounded-full px-3 py-1 text-[10px] font-semibold ${
-                        vectorized
-                          ? "bg-emerald-100 text-emerald-700"
-                          : "bg-white text-slate-500"
-                      }`}
-                    >
-                      {vectorized ? "Ready" : "Not Ready"}
-                    </span>
-                  </div>
-
-                  <button
-                    onClick={handleVectorize}
-                    disabled={!file || !!processing || vectorized}
-                    className="mt-5 flex w-full items-center justify-center gap-2 rounded-xl bg-violet-600 px-4 py-3 text-xs font-semibold text-white hover:bg-violet-700 disabled:opacity-40"
-                  >
-                    {processing === "vectorize" ? (
-                      <Loader2 size={15} className="animate-spin" />
-                    ) : (
-                      <Database size={15} />
-                    )}
-                    {vectorized ? "Vectorization Completed" : "Start Vectorization"}
-                  </button>
-                </div>
-              </div>
-            </section>
-
-            {/* CHAT */}
-
-            <section className="flex min-h-[480px] flex-col overflow-hidden rounded-2xl border bg-white shadow-sm">
-
-              {/* CHAT HEADER */}
-
-              <div className="flex flex-wrap items-center gap-3 border-b px-5 py-4">
-                <div className="rounded-xl bg-emerald-50 p-2.5 text-emerald-700">
-                  <MessageSquare size={20} />
-                </div>
-
-                <div>
-                  <h3 className="text-sm font-bold">Chat with your PDF</h3>
-                  <p className="text-[11px] text-slate-400">
-                    {messages.length} messages
-                  </p>
+                  <span className="font-semibold">
+                    {error}
+                  </span>
                 </div>
 
                 <button
-                  onClick={handleNewChat}
-                  disabled={chatLoading}
-                  className="ml-auto flex items-center gap-2 rounded-lg border px-3 py-2 text-xs font-semibold hover:bg-emerald-50 disabled:opacity-50"
+                  onClick={() => setError("")}
+                  className="rounded-lg p-1 text-red-700 hover:bg-red-100"
                 >
-                  <Plus size={15} />
-                  New Chat
+                  <X size={14} />
                 </button>
               </div>
+            )}
 
-              {/* NEW: ANSWER ENGINE SELECTOR */}
+            {/* DOCUMENT INGESTION */}
 
-              <div className="border-b bg-white px-5 py-4">
-                <div className="flex flex-wrap items-center justify-between gap-3">
-                  <div className="flex items-center gap-2">
-                    <Settings2 size={17} className="text-slate-500" />
-                    <div>
-                      <p className="text-xs font-bold text-slate-800">
-                        Answer Engine
-                      </p>
-                      <p className="text-[10px] text-slate-400">
-                        Choose how your PDF answers are generated
+            <section
+              onDragOver={(e) => {
+                e.preventDefault();
+                setIsDragging(true);
+              }}
+              onDragLeave={() => setIsDragging(false)}
+              onDrop={handleDrop}
+              className={`rounded-2xl border bg-[#fffdf9] p-5 shadow-[0_6px_24px_rgba(31,20,17,0.07)] transition-all ${
+                isDragging
+                  ? "border-[#9c4a27] bg-[#fdf5ee] ring-4 ring-[#9c4a27]/15"
+                  : "border-[#d4c4b2]"
+              }`}
+            >
+              <input
+                ref={fileInputRef}
+                type="file"
+                accept=".pdf,application/pdf"
+                className="hidden"
+                onChange={(e) =>
+                  handleFileChange(e.target.files?.[0])
+                }
+              />
+
+              <div className="flex flex-col justify-between gap-4 lg:flex-row lg:items-center">
+                <div className="flex min-w-0 flex-1 items-center gap-4">
+                  <div
+                    className={`flex h-12 w-12 shrink-0 items-center justify-center rounded-2xl border transition ${
+                      vectorized
+                        ? "border-[#b8d1b2] bg-[#e6f2e3] text-[#2f5e2a]"
+                        : "border-[#d8c8b6] bg-[#f3eadf] text-[#7c3b1e]"
+                    }`}
+                  >
+                    {vectorized ? (
+                      <CheckCircle2 size={22} />
+                    ) : (
+                      <UploadCloud size={22} />
+                    )}
+                  </div>
+
+                  {!file ? (
+                    <div className="min-w-0 flex-1">
+                      <div className="flex flex-wrap items-center gap-2">
+                        <h3 className="text-sm font-bold text-[#1f1411]">
+                          Knowledge Source
+                        </h3>
+
+                        <span className="rounded-full border border-[#dfd1c1] bg-[#f4ece2] px-2.5 py-0.5 text-[10px] font-bold text-[#6e5849]">
+                          PDF Format
+                        </span>
+                      </div>
+
+                      <p className="mt-0.5 text-xs text-[#6e5849]">
+                        Drag &amp; drop a PDF here, or{" "}
+                        <button
+                          type="button"
+                          onClick={() =>
+                            fileInputRef.current?.click()
+                          }
+                          className="font-bold text-[#9c4a27] underline decoration-[#9c4a27]/50 underline-offset-4 transition hover:text-[#753418]"
+                        >
+                          browse local files
+                        </button>
                       </p>
                     </div>
-                  </div>
+                  ) : (
+                    <div className="flex min-w-0 flex-1 items-center justify-between gap-3 rounded-xl border border-[#d6c7b6] bg-[#f5ede3] px-3.5 py-2.5">
+                      <div className="flex min-w-0 items-center gap-3">
+                        <FileText
+                          size={18}
+                          className="shrink-0 text-[#9c4a27]"
+                        />
 
-                  <div className="flex rounded-xl border bg-slate-50 p-1">
-                    <button
-                      type="button"
-                      onClick={() => setAnswerMode("llm")}
-                      disabled={chatLoading}
-                      className={`flex items-center gap-2 rounded-lg px-4 py-2 text-xs font-semibold transition ${
-                        answerMode === "llm"
-                          ? "bg-emerald-600 text-white shadow-sm"
-                          : "text-slate-600 hover:bg-white"
-                      } disabled:cursor-not-allowed disabled:opacity-50`}
-                    >
-                      <Brain size={15} />
-                      LLM
-                    </button>
+                        <div className="min-w-0">
+                          <p className="truncate text-xs font-bold text-[#1f1411]">
+                            {file.name}
+                          </p>
 
-                    <button
-                      type="button"
-                      onClick={() => setAnswerMode("rule_based")}
-                      disabled={chatLoading}
-                      className={`flex items-center gap-2 rounded-lg px-4 py-2 text-xs font-semibold transition ${
-                        answerMode === "rule_based"
-                          ? "bg-violet-600 text-white shadow-sm"
-                          : "text-slate-600 hover:bg-white"
-                      } disabled:cursor-not-allowed disabled:opacity-50`}
-                    >
-                      <Settings2 size={15} />
-                      Rule-Based
-                    </button>
-                  </div>
+                          <div className="mt-0.5 flex items-center gap-2 text-[10px] font-medium text-[#6e5849]">
+                            <span>
+                              {(file.size / 1024 / 1024).toFixed(2)} MB
+                            </span>
+
+                            <span>•</span>
+
+                            <span
+                              className={`font-bold ${
+                                vectorized
+                                  ? "text-[#2f5e2a]"
+                                  : extracted
+                                    ? "text-[#9c4a27]"
+                                    : "text-[#6e5849]"
+                              }`}
+                            >
+                              {vectorized
+                                ? "Indexed & Searchable"
+                                : extracted
+                                  ? "Text Extracted"
+                                  : "Awaiting Extraction"}
+                            </span>
+                          </div>
+                        </div>
+                      </div>
+
+                      <button
+                        type="button"
+                        onClick={handleClearFile}
+                        disabled={!!processing}
+                        className="rounded-lg p-1.5 text-[#6e5849] transition hover:bg-[#e4d6c5] hover:text-[#1f1411] disabled:opacity-40"
+                        title="Remove file"
+                      >
+                        <X size={15} />
+                      </button>
+                    </div>
+                  )}
                 </div>
 
-                <div className="mt-3 flex items-start gap-2 rounded-lg bg-slate-50 px-3 py-2">
-                  {answerMode === "llm" ? (
-                    <>
-                      <Brain size={14} className="mt-0.5 shrink-0 text-emerald-600" />
-                      <p className="text-[10px] leading-5 text-slate-500">
-                        <span className="font-semibold text-emerald-700">
-                          LLM mode:
-                        </span>{" "}
-                        Uses Ollama to generate answers from retrieved PDF content.
-                      </p>
-                    </>
+                {/* PIPELINE BUTTONS */}
+
+                <div className="flex flex-wrap items-center gap-2.5 border-t border-[#e6dbd0] pt-3 lg:border-t-0 lg:pt-0">
+                  {!file ? (
+                    <button
+                      type="button"
+                      onClick={() =>
+                        fileInputRef.current?.click()
+                      }
+                      className="flex items-center gap-2 rounded-xl border border-[#cbbba8] bg-[#f4ece2] px-4 py-2.5 text-xs font-bold text-[#2b1d19] shadow-2xs transition hover:border-[#9c4a27] hover:bg-[#ebe0d3]"
+                    >
+                      <UploadCloud
+                        size={15}
+                        className="text-[#9c4a27]"
+                      />
+                      Select PDF
+                    </button>
                   ) : (
                     <>
-                      <Settings2 size={14} className="mt-0.5 shrink-0 text-violet-600" />
-                      <p className="text-[10px] leading-5 text-slate-500">
-                        <span className="font-semibold text-violet-700">
-                          Rule-Based mode:
-                        </span>{" "}
-                        Uses Python matching and sentence extraction on retrieved PDF content. Ollama is not used.
-                      </p>
+                      <button
+                        type="button"
+                        onClick={handleExtract}
+                        disabled={!!processing}
+                        className={`flex items-center gap-2 rounded-xl px-4 py-2.5 text-xs font-bold transition ${
+                          extracted
+                            ? "border border-[#cbbba8] bg-[#f2e8dc] text-[#2b1d19]"
+                            : "bg-[#261915] text-white shadow-sm hover:bg-[#140c0a]"
+                        } disabled:opacity-45`}
+                      >
+                        {processing === "extract" ? (
+                          <Loader2
+                            size={14}
+                            className="animate-spin"
+                          />
+                        ) : extracted ? (
+                          <Check
+                            size={14}
+                            className="text-[#2f5e2a]"
+                          />
+                        ) : (
+                          <span className="font-mono text-[10px] text-[#e09a72]">
+                            01
+                          </span>
+                        )}
+
+                        {extracted ? "Extracted" : "Extract Text"}
+                      </button>
+
+                      <ArrowRight
+                        size={14}
+                        className="hidden text-[#9c8978] sm:block"
+                      />
+
+                      <button
+                        type="button"
+                        onClick={handleVectorize}
+                        disabled={
+                          !file || !!processing || vectorized
+                        }
+                        className={`flex items-center gap-2 rounded-xl px-4 py-2.5 text-xs font-bold transition ${
+                          vectorized
+                            ? "border border-[#b5cfb0] bg-[#e6f2e3] text-[#264d22]"
+                            : "bg-[#9c4a27] text-white shadow-sm hover:bg-[#803b1d]"
+                        } disabled:opacity-45`}
+                      >
+                        {processing === "vectorize" ? (
+                          <Loader2
+                            size={14}
+                            className="animate-spin"
+                          />
+                        ) : vectorized ? (
+                          <Check size={14} />
+                        ) : (
+                          <Database size={14} />
+                        )}
+
+                        {vectorized
+                          ? "Vectorized"
+                          : "Build Index"}
+                      </button>
                     </>
                   )}
                 </div>
               </div>
+            </section>
 
-              {/* CHAT MESSAGES */}
+            {/* CONVERSATION STAGE */}
 
-              <div className="flex-1 space-y-5 bg-[#fbfcfb] p-4 sm:p-6">
-                {messages.length === 0 && !chatLoading && (
-                  <div className="flex min-h-[280px] flex-col items-center justify-center text-center">
-                    <div className="mb-4 rounded-2xl bg-emerald-50 p-4 text-emerald-600">
-                      <Sparkles size={28} />
+            <section className="flex min-h-[540px] flex-col overflow-hidden rounded-2xl border border-[#d4c4b2] bg-[#fffdf9] shadow-[0_10px_35px_rgba(31,20,17,0.08)]">
+
+              {/* STAGE HEADER */}
+
+              <div className="flex flex-wrap items-center justify-between gap-4 border-b border-[#dfd3c5] bg-[#f7f1e8] px-5 py-3.5 sm:px-6">
+                <div className="flex items-center gap-3">
+                  <div className="flex h-9 w-9 items-center justify-center rounded-xl border border-[#d8c8b6] bg-[#fffdf9] text-[#9c4a27] shadow-2xs">
+                    <Sparkles size={17} />
+                  </div>
+
+                  <div>
+                    <div className="flex items-center gap-2">
+                      <h3 className="text-xs font-bold tracking-tight text-[#1f1411]">
+                        Synthesis Console
+                      </h3>
+
+                      <span className="rounded-md border border-[#d8c8b6] bg-[#fffdf9] px-2 py-0.5 font-mono text-[10px] font-bold text-[#5c483b]">
+                        {messages.length} msgs
+                      </span>
                     </div>
 
-                    <h3 className="text-sm font-bold">Where should we start?</h3>
+                    <p className="text-[11px] font-medium text-[#756254]">
+                      {getModeDescription(answerMode)}
+                    </p>
+                  </div>
+                </div>
 
-                    <p className="mt-2 max-w-sm text-xs leading-6 text-slate-400">
-                      Ask questions about your indexed PDF. Your answers will include source information when available.
+                {/* THREE ENGINE SWITCHER */}
+
+                <div className="flex flex-wrap items-center gap-1 rounded-xl border border-[#cfc0ae] bg-[#e9dfd2] p-1">
+
+                  {/* LLM */}
+
+                  <button
+                    type="button"
+                    onClick={() => setAnswerMode("llm")}
+                    disabled={chatLoading}
+                    className={`flex items-center gap-1.5 rounded-lg px-3 py-1.5 text-xs font-bold transition-all ${
+                      answerMode === "llm"
+                        ? "bg-[#261915] text-white shadow-xs"
+                        : "text-[#5c483b] hover:text-[#1f1411]"
+                    } disabled:opacity-50`}
+                  >
+                    <Brain
+                      size={14}
+                      className={
+                        answerMode === "llm"
+                          ? "text-[#e09a72]"
+                          : "opacity-75"
+                      }
+                    />
+                    LLM
+                  </button>
+
+                  {/* RULE BASED */}
+
+                  <button
+                    type="button"
+                    onClick={() => setAnswerMode("rule_based")}
+                    disabled={chatLoading}
+                    className={`flex items-center gap-1.5 rounded-lg px-3 py-1.5 text-xs font-bold transition-all ${
+                      answerMode === "rule_based"
+                        ? "bg-[#9c4a27] text-white shadow-xs"
+                        : "text-[#5c483b] hover:text-[#1f1411]"
+                    } disabled:opacity-50`}
+                  >
+                    <Cpu
+                      size={14}
+                      className={
+                        answerMode === "rule_based"
+                          ? "text-white"
+                          : "opacity-75"
+                      }
+                    />
+                    Rule-Based
+                  </button>
+
+                  {/* TF-IDF */}
+
+                  <button
+                    type="button"
+                    onClick={() => setAnswerMode("tfidf")}
+                    disabled={chatLoading}
+                    className={`flex items-center gap-1.5 rounded-lg px-3 py-1.5 text-xs font-bold transition-all ${
+                      answerMode === "tfidf"
+                        ? "bg-[#51458a] text-white shadow-xs"
+                        : "text-[#5c483b] hover:text-[#1f1411]"
+                    } disabled:opacity-50`}
+                  >
+                    <Database
+                      size={14}
+                      className={
+                        answerMode === "tfidf"
+                          ? "text-white"
+                          : "opacity-75"
+                      }
+                    />
+                    TF-IDF
+                  </button>
+                </div>
+              </div>
+
+              {/* MESSAGES */}
+
+              <div className="flex-1 space-y-6 bg-[#f5efe6] px-4 py-6 sm:px-8">
+                {messages.length === 0 && !chatLoading ? (
+                  <div className="mx-auto flex min-h-[310px] max-w-md flex-col items-center justify-center text-center">
+                    <div className="mb-4 flex h-14 w-14 items-center justify-center rounded-2xl border border-[#d6c7b6] bg-[#fffdf9] text-[#9c4a27] shadow-sm">
+                      <BookOpen
+                        size={24}
+                        strokeWidth={1.85}
+                      />
+                    </div>
+
+                    <h3 className="text-base font-bold tracking-tight text-[#1f1411]">
+                      Interrogate your document
+                    </h3>
+
+                    <p className="mt-1.5 text-xs leading-relaxed text-[#6e5849]">
+                      Upload and index a PDF above, then ask
+                      analytical questions, extract structured
+                      summaries, or verify specific clauses.
                     </p>
 
-                    <div className="mt-5 flex flex-wrap justify-center gap-2">
+                    <div className="mt-6 flex flex-wrap justify-center gap-2">
                       {[
-                        "Summarize this document",
-                        "Explain the key points",
-                        "Find important tables",
+                        "Provide an executive summary",
+                        "Extract key findings & metrics",
+                        "List critical definitions",
                       ].map((prompt) => (
                         <button
                           key={prompt}
-                          onClick={() => setQuestion(prompt)}
-                          className="rounded-full border bg-white px-3 py-2 text-[10px] text-slate-500 hover:border-emerald-400 hover:text-emerald-700"
+                          type="button"
+                          onClick={() => {
+                            setQuestion(prompt);
+                            textareaRef.current?.focus();
+                          }}
+                          className="rounded-xl border border-[#cfc0ae] bg-[#fffdf9] px-3.5 py-2 text-[11px] font-semibold text-[#3e2723] shadow-2xs transition hover:-translate-y-0.5 hover:border-[#9c4a27] hover:bg-[#fdf6ee]"
                         >
                           {prompt}
                         </button>
                       ))}
                     </div>
                   </div>
+                ) : (
+                  messages.map((message, index) => {
+                    const isUser = message.role === "user";
+
+                    return (
+                      <div
+                        key={message.id || index}
+                        className={`flex items-start gap-3.5 ${
+                          isUser ? "flex-row-reverse" : ""
+                        }`}
+                      >
+                        <div
+                          className={`flex h-8 w-8 shrink-0 items-center justify-center rounded-xl text-xs shadow-xs ${
+                            isUser
+                              ? "bg-[#261915] text-white"
+                              : "border border-[#d4c4b2] bg-[#fffdf9] text-[#9c4a27]"
+                          }`}
+                        >
+                          {isUser ? (
+                            <User size={15} />
+                          ) : (
+                            <Bot size={16} />
+                          )}
+                        </div>
+
+                        <div
+                          className={`${
+                            isUser
+                              ? "items-end"
+                              : "items-start"
+                          } flex max-w-[85%] flex-col sm:max-w-[78%]`}
+                        >
+                          <div className="mb-1 flex items-center gap-2 px-1 text-[10px] font-bold uppercase tracking-wider text-[#756254]">
+                            <span>
+                              {isUser ? "You" : "DocuMind"}
+                            </span>
+
+                            {!isUser && (
+                              <span
+                                className={`rounded border px-1.5 py-0.5 font-mono text-[9px] ${
+                                  getEngineBadgeClass(
+                                    message.answer_mode
+                                  )
+                                }`}
+                              >
+                                {message.engine ??
+                                  getEngineLabel(message.answer_mode)}
+                              </span>
+                            )}
+                          </div>
+
+                          <div
+                            className={`rounded-2xl px-4 py-3.5 text-[13.5px] leading-relaxed shadow-xs ${
+                              isUser
+                                ? "rounded-tr-sm bg-[#261915] text-[#fffaf5]"
+                                : "rounded-tl-sm border border-[#d6c7b6] bg-[#fffdf9] text-[#1f1411]"
+                            }`}
+                          >
+                            {isUser ? (
+                              <p className="whitespace-pre-wrap">
+                                {message.content}
+                              </p>
+                            ) : (
+                              <div className="prose prose-sm max-w-none text-[#1f1411] prose-headings:font-bold prose-headings:tracking-tight prose-headings:text-[#1f1411] prose-p:leading-relaxed prose-a:text-[#9c4a27] prose-strong:text-[#1f1411] prose-code:rounded-md prose-code:bg-[#f2e8dc] prose-code:px-1.5 prose-code:py-0.5 prose-code:font-mono prose-code:text-xs prose-code:text-[#7c3b1e] prose-pre:rounded-xl prose-pre:border prose-pre:border-[#d6c7b6] prose-pre:bg-[#f7f1e8] prose-blockquote:border-l-[#9c4a27] prose-blockquote:text-[#5c483b] prose-th:bg-[#f2e8dc] prose-th:px-3 prose-th:py-2 prose-td:border-[#dfd3c5] prose-td:px-3 prose-td:py-2">
+                                <ReactMarkdown
+                                  remarkPlugins={[remarkGfm]}
+                                >
+                                  {message.content}
+                                </ReactMarkdown>
+                              </div>
+                            )}
+                          </div>
+                        </div>
+                      </div>
+                    );
+                  })
                 )}
 
-                {messages.map((message, index) => (
-                  <div
-                    key={message.id || index}
-                    className={`flex items-start gap-3 ${
-                      message.role === "user" ? "flex-row-reverse" : ""
-                    }`}
-                  >
-                    <div
-                      className={`flex h-9 w-9 shrink-0 items-center justify-center rounded-full ${
-                        message.role === "user"
-                          ? "bg-slate-200 text-slate-700"
-                          : "bg-emerald-100 text-emerald-700"
-                      }`}
-                    >
-                      {message.role === "user" ? (
-                        <User size={16} />
-                      ) : (
-                        <Bot size={17} />
-                      )}
-                    </div>
-
-                    <div
-                      className={`max-w-[88%] rounded-2xl px-4 py-3 text-xs leading-7 ${
-                        message.role === "user"
-                          ? "whitespace-pre-wrap rounded-tr-md bg-emerald-600 text-white"
-                          : "rounded-tl-md border bg-white text-slate-700 shadow-sm"
-                      }`}
-                    >
-                      {message.role === "user" ? (
-                        message.content
-                      ) : (
-                        <div className="prose prose-sm max-w-none prose-headings:text-slate-900 prose-p:leading-7 prose-li:leading-7">
-                          <ReactMarkdown remarkPlugins={[remarkGfm]}>
-                            {message.content}
-                          </ReactMarkdown>
-                        </div>
-                      )}
-                    </div>
-                  </div>
-                ))}
+                {/* THINKING INDICATOR */}
 
                 {chatLoading && (
-                  <div className="flex items-start gap-3">
-                    <div className="flex h-9 w-9 items-center justify-center rounded-full bg-emerald-100 text-emerald-700">
-                      <Bot size={17} />
+                  <div className="flex items-start gap-3.5">
+                    <div className="flex h-8 w-8 shrink-0 items-center justify-center rounded-xl border border-[#d4c4b2] bg-[#fffdf9] text-[#9c4a27] shadow-2xs">
+                      <Bot size={16} />
                     </div>
 
-                    <div className="flex items-center gap-2 rounded-xl border bg-white px-4 py-3 text-xs text-slate-500">
-                      <Loader2 size={15} className="animate-spin text-emerald-600" />
-                      {answerMode === "llm"
-                        ? "Generating answer with Ollama..."
-                        : "Finding an answer using rule-based matching..."}
+                    <div className="flex items-center gap-2.5 rounded-2xl rounded-tl-sm border border-[#d6c7b6] bg-[#fffdf9] px-4 py-3 text-xs font-semibold text-[#5c483b] shadow-xs">
+                      <Loader2
+                        size={14}
+                        className="animate-spin text-[#9c4a27]"
+                      />
+
+                      <span>
+                        {getLoadingMessage(requestMode)}
+                      </span>
                     </div>
                   </div>
                 )}
@@ -974,69 +1430,79 @@ export default function App() {
                 <div ref={messagesEndRef} />
               </div>
 
-              {/* QUESTION INPUT */}
+              {/* COMPOSER */}
 
-              <form
-                onSubmit={handleAsk}
-                className="border-t bg-white p-4 sm:p-5"
-              >
-                <p className="mb-2 text-[10px] text-slate-500">
-                  Document Q&A: Ask questions about your indexed PDF.
-                </p>
-
-                <div className="flex items-end gap-2 rounded-xl border bg-slate-50 p-2 focus-within:border-emerald-400 focus-within:bg-white">
+              <div className="border-t border-[#dfd3c5] bg-[#f7f1e8] p-4 sm:px-6 sm:py-4">
+                <form
+                  onSubmit={handleAsk}
+                  className="mx-auto flex max-w-4xl items-end gap-2.5 rounded-2xl border border-[#c7b6a3] bg-[#fffdf9] p-2 shadow-sm transition focus-within:border-[#9c4a27] focus-within:ring-4 focus-within:ring-[#9c4a27]/15"
+                >
                   <textarea
-                    value={question}
-                    onChange={(e) => setQuestion(e.target.value)}
-                    onKeyDown={(e) => {
-                      if (e.key === "Enter" && !e.shiftKey) {
-                        e.preventDefault();
-                        void handleAsk();
-                      }
-                    }}
-                    disabled={chatLoading}
+                    ref={textareaRef}
                     rows={1}
+                    value={question}
+                    onChange={(e) =>
+                      setQuestion(e.target.value)
+                    }
+                    onKeyDown={handleKeyDown}
                     placeholder="Ask a question about your document..."
-                    className="max-h-32 min-h-[40px] flex-1 resize-y bg-transparent px-2 py-2 text-xs outline-none"
+                    disabled={chatLoading}
+                    className="max-h-[140px] flex-1 resize-none bg-transparent px-3 py-2 text-xs leading-relaxed text-[#1f1411] outline-none placeholder:text-[#8c7769] sm:text-sm"
                   />
 
                   <button
                     type="submit"
-                    disabled={!question.trim() || chatLoading}
-                    className="flex h-10 w-10 shrink-0 items-center justify-center rounded-lg bg-emerald-600 text-white hover:bg-emerald-700 disabled:bg-slate-300"
+                    disabled={
+                      !question.trim() || chatLoading
+                    }
+                    className="flex h-9 w-9 shrink-0 items-center justify-center rounded-xl bg-[#9c4a27] text-white shadow-sm transition hover:bg-[#803b1d] active:scale-95 disabled:cursor-not-allowed disabled:bg-[#cbbba8] disabled:opacity-60"
+                    title="Send message"
                   >
                     {chatLoading ? (
-                      <Loader2 size={17} className="animate-spin" />
+                      <Loader2
+                        size={16}
+                        className="animate-spin"
+                      />
                     ) : (
-                      <Send size={17} />
+                      <ArrowUp
+                        size={17}
+                        strokeWidth={2.4}
+                      />
                     )}
                   </button>
+                </form>
+
+                <div className="mx-auto mt-2 flex max-w-4xl items-center justify-between px-1 text-[10px] font-medium text-[#756254]">
+                  <span>
+                    Press{" "}
+                    <kbd className="font-mono font-bold text-[#3e2723]">
+                      Enter
+                    </kbd>{" "}
+                    to send ·{" "}
+                    <kbd className="font-mono font-bold text-[#3e2723]">
+                      Shift + Enter
+                    </kbd>{" "}
+                    for new line
+                  </span>
+
+                  <span
+                    className={
+                      vectorized
+                        ? "font-bold text-[#2f5e2a]"
+                        : "text-[#756254]"
+                    }
+                  >
+                    {vectorized
+                      ? "● Vector index active"
+                      : "Tip: Build index for semantic retrieval"}
+                  </span>
                 </div>
-
-                <p className="mt-2 text-center text-[9px] text-slate-400">
-                  Verify important information against your original PDF.
-                </p>
-              </form>
-            </section>
-
-            {/* ERROR MESSAGE */}
-
-            {error && (
-              <div className="flex items-start gap-3 rounded-xl border border-red-100 bg-red-50 p-3 text-xs text-red-700">
-                <AlertCircle size={17} className="shrink-0" />
-                <p className="flex-1 break-words">{error}</p>
-                <button onClick={() => setError("")}>
-                  <X size={15} />
-                </button>
               </div>
-            )}
-
-            <footer className="pb-4 text-center text-[10px] text-slate-400">
-              DocuMind · PDF Extraction and Retrieval-Augmented Generation
-            </footer>
+            </section>
           </div>
         </div>
       </main>
     </div>
   );
 }
+

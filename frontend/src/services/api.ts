@@ -1,8 +1,14 @@
 
 import axios from "axios";
 
+// =====================================================
+// API CONFIGURATION
+// =====================================================
+
 const api = axios.create({
-  baseURL: import.meta.env.VITE_API_BASE_URL || "http://127.0.0.1:8000",
+  baseURL:
+    import.meta.env.VITE_API_BASE_URL ||
+    "http://127.0.0.1:8000",
   timeout: 120000,
 });
 
@@ -12,7 +18,11 @@ const api = axios.create({
 
 export type ApiResponse = Record<string, unknown>;
 
-export type AnswerMode = "llm" | "rule_based";
+// Three supported answer modes
+export type AnswerMode =
+  | "llm"
+  | "rule_based"
+  | "tfidf";
 
 export type AskResponse = {
   question: string;
@@ -21,6 +31,8 @@ export type AskResponse = {
   engine?: string;
   retrieved_chunks_count?: number;
   sources?: Array<Record<string, unknown>>;
+  retrieved_chunks?: Array<Record<string, unknown>>;
+  confidence?: number;
   cache_hit?: boolean;
   conversation_id?: string | null;
   timings?: Record<string, number>;
@@ -31,6 +43,8 @@ export type ChatMessage = {
   role: "user" | "assistant";
   content: string;
   created_at?: string;
+  answer_mode?: AnswerMode | null;
+  engine?: string | null;
 };
 
 export type Conversation = {
@@ -44,68 +58,130 @@ export type Conversation = {
 };
 
 // =====================================================
+// ANSWER MODE VALIDATION
+// =====================================================
+
+function normalizeAnswerMode(
+  value: unknown
+): AnswerMode | null {
+  if (
+    value === "llm" ||
+    value === "rule_based" ||
+    value === "tfidf"
+  ) {
+    return value;
+  }
+
+  return null;
+}
+
+// =====================================================
+// DEFAULT ENGINE LABELS
+// =====================================================
+
+function getDefaultEngine(
+  mode: AnswerMode | null
+): string | null {
+  switch (mode) {
+    case "llm":
+      return "Ollama";
+
+    case "rule_based":
+      return "Rule-Based QA";
+
+    case "tfidf":
+      return "TF-IDF + Cosine Similarity";
+
+    default:
+      return null;
+  }
+}
+
+// =====================================================
 // NORMALIZE CONVERSATION RESPONSE
 // =====================================================
 
-function unwrapConversation(data: unknown): Conversation {
+function unwrapConversation(
+  data: unknown
+): Conversation {
   const root = (data ?? {}) as Record<string, unknown>;
 
-  const raw = (root.conversation ?? root) as Record<string, unknown>;
+  const raw = (root.conversation ?? root) as Record<
+    string,
+    unknown
+  >;
 
-  const id = String(raw.conversation_id ?? raw.id ?? "");
+  const id = String(
+    raw.conversation_id ?? raw.id ?? ""
+  );
 
   const rawMessages = Array.isArray(raw.messages)
     ? raw.messages
     : [];
 
-  const messages: ChatMessage[] = rawMessages.reduce<ChatMessage[]>(
-    (result, item) => {
-      if (!item || typeof item !== "object") {
+  const messages: ChatMessage[] =
+    rawMessages.reduce<ChatMessage[]>(
+      (result, item) => {
+        if (!item || typeof item !== "object") {
+          return result;
+        }
+
+        const message = item as Record<string, unknown>;
+
+        const role =
+          message.role === "user" ||
+          message.role === "assistant"
+            ? message.role
+            : null;
+
+        const content =
+          typeof message.content === "string"
+            ? message.content
+            : typeof message.message === "string"
+              ? message.message
+              : "";
+
+        if (!role || !content.trim()) {
+          return result;
+        }
+
+        const answerMode =
+          normalizeAnswerMode(message.answer_mode);
+
+        const engine =
+          typeof message.engine === "string"
+            ? message.engine
+            : getDefaultEngine(answerMode);
+
+        result.push({
+          id:
+            typeof message.id === "string"
+              ? message.id
+              : undefined,
+
+          role,
+          content,
+
+          created_at:
+            typeof message.created_at === "string"
+              ? message.created_at
+              : undefined,
+
+          answer_mode: answerMode,
+          engine,
+        });
+
         return result;
-      }
-
-      const message = item as Record<string, unknown>;
-
-      const role =
-        message.role === "user" || message.role === "assistant"
-          ? message.role
-          : null;
-
-      const content =
-        typeof message.content === "string"
-          ? message.content
-          : typeof message.message === "string"
-            ? message.message
-            : "";
-
-      if (!role || !content.trim()) {
-        return result;
-      }
-
-      result.push({
-        id:
-          typeof message.id === "string"
-            ? message.id
-            : undefined,
-
-        role,
-        content,
-
-        created_at:
-          typeof message.created_at === "string"
-            ? message.created_at
-            : undefined,
-      });
-
-      return result;
-    },
-    []
-  );
+      },
+      []
+    );
 
   return {
     id,
     conversation_id: id,
+
     title: String(raw.title ?? "New chat"),
+
     messages,
 
     created_at:
@@ -133,9 +209,13 @@ export async function extractFull(
   file: File
 ): Promise<ApiResponse> {
   const formData = new FormData();
+
   formData.append("file", file);
 
-  const response = await api.post("/extract/full", formData);
+  const response = await api.post(
+    "/extract/full",
+    formData
+  );
 
   return response.data;
 }
@@ -149,7 +229,10 @@ export async function extractPages(
   formData.append("file", file);
   formData.append("pages", pages);
 
-  const response = await api.post("/extract/page-wise", formData);
+  const response = await api.post(
+    "/extract/page-wise",
+    formData
+  );
 
   return response.data;
 }
@@ -165,7 +248,7 @@ export async function vectorize(): Promise<ApiResponse> {
 }
 
 // =====================================================
-// ASK QUESTION - LLM / RULE-BASED
+// ASK QUESTION
 // =====================================================
 
 export async function askQuestion(
@@ -180,7 +263,13 @@ export async function askQuestion(
   }
 
   if (!conversationId) {
-    throw new Error("Please create or select a conversation first.");
+    throw new Error(
+      "Please create or select a conversation first."
+    );
+  }
+
+  if (!normalizeAnswerMode(answerMode)) {
+    throw new Error("Invalid answer mode selected.");
   }
 
   const payload = {
@@ -203,7 +292,23 @@ export async function askQuestion(
     typeof response.data.answer !== "string" ||
     !response.data.answer.trim()
   ) {
-    throw new Error("The server returned an empty answer.");
+    throw new Error(
+      "The server returned an empty answer."
+    );
+  }
+
+  // Check whether backend returned the requested mode.
+  if (response.data.answer_mode !== answerMode) {
+    console.warn("Answer mode mismatch:", {
+      requested: answerMode,
+      received: response.data.answer_mode,
+    });
+  }
+
+  // Fill engine label if backend did not return one.
+  if (!response.data.engine) {
+    response.data.engine =
+      getDefaultEngine(answerMode) ?? undefined;
   }
 
   return response.data;
@@ -213,7 +318,9 @@ export async function askQuestion(
 // GET ALL CONVERSATIONS
 // =====================================================
 
-export async function getConversations(): Promise<Conversation[]> {
+export async function getConversations(): Promise<
+  Conversation[]
+> {
   const response = await api.get("/conversations");
 
   const data = response.data as
@@ -238,9 +345,14 @@ export async function getConversations(): Promise<Conversation[]> {
 export async function createConversation(
   title = "New chat"
 ): Promise<Conversation> {
-  const response = await api.post("/conversations", { title });
+  const response = await api.post(
+    "/conversations",
+    { title }
+  );
 
-  const conversation = unwrapConversation(response.data);
+  const conversation = unwrapConversation(
+    response.data
+  );
 
   if (!conversation.id) {
     console.error(
@@ -268,13 +380,19 @@ export async function getConversation(
   }
 
   const response = await api.get(
-    `/conversations/${encodeURIComponent(conversationId)}`
+    `/conversations/${encodeURIComponent(
+      conversationId
+    )}`
   );
 
-  const conversation = unwrapConversation(response.data);
+  const conversation = unwrapConversation(
+    response.data
+  );
 
   if (!conversation.id) {
-    throw new Error("Invalid conversation response from server.");
+    throw new Error(
+      "Invalid conversation response from server."
+    );
   }
 
   return conversation;
@@ -288,8 +406,14 @@ export async function deleteConversation(
   conversationId: string
 ): Promise<void> {
   await api.delete(
-    `/conversations/${encodeURIComponent(conversationId)}`
+    `/conversations/${encodeURIComponent(
+      conversationId
+    )}`
   );
 }
+
+// =====================================================
+// EXPORT API INSTANCE
+// =====================================================
 
 export default api;

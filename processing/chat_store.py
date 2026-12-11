@@ -14,6 +14,12 @@ from processing.vector_store import get_redis_client
 CHAT_KEY_PREFIX = "documind:chat:"
 MAX_CONVERSATIONS = 7
 
+VALID_ANSWER_MODES = (
+    "llm",
+    "rule_based",
+    "tfidf",
+)
+
 
 # =========================================================
 # HELPERS
@@ -39,8 +45,10 @@ def decode_redis_value(value):
 
 def prepare_conversation_response(conversation):
     """
-    Keep the original 'id' for backend compatibility
-    and expose 'conversation_id' for the frontend.
+    Preserve compatibility with existing conversations.
+
+    Old messages without answer_mode remain readable.
+    New assistant messages include answer_mode and engine.
     """
 
     if conversation is None:
@@ -48,13 +56,31 @@ def prepare_conversation_response(conversation):
 
     result = dict(conversation)
 
-    conversation_id = result.get("conversation_id") or result.get("id")
+    conversation_id = (
+        result.get("conversation_id")
+        or result.get("id")
+    )
 
     result["id"] = conversation_id
     result["conversation_id"] = conversation_id
 
     result.setdefault("title", "New Chat")
     result.setdefault("messages", [])
+
+    normalized_messages = []
+
+    for message in result["messages"]:
+        if not isinstance(message, dict):
+            continue
+
+        normalized_message = dict(message)
+
+        normalized_message.setdefault("answer_mode", None)
+        normalized_message.setdefault("engine", None)
+
+        normalized_messages.append(normalized_message)
+
+    result["messages"] = normalized_messages
 
     return result
 
@@ -70,7 +96,6 @@ def save_conversation(conversation):
     if not conversation_id:
         raise ValueError("Conversation ID is missing.")
 
-    # Keep both keys consistent.
     conversation["id"] = conversation_id
     conversation["conversation_id"] = conversation_id
 
@@ -84,10 +109,6 @@ def save_conversation(conversation):
 
 
 def get_all_conversations():
-    """
-    Internal helper to retrieve all saved conversations.
-    """
-
     redis_client = get_redis_client()
 
     conversations = []
@@ -143,9 +164,7 @@ def list_conversations():
 def create_conversation(title=None):
     existing_conversations = get_all_conversations()
 
-    # Enforce the seven-conversation limit.
     if len(existing_conversations) >= MAX_CONVERSATIONS:
-
         oldest_conversation = min(
             existing_conversations,
             key=lambda item: item.get("created_at") or "",
@@ -213,9 +232,33 @@ def append_message(
     conversation_id,
     role,
     content,
+    answer_mode=None,
+    engine=None,
 ):
+    """
+    Save a conversation message.
+
+    Supported assistant answer modes:
+        llm
+        rule_based
+        tfidf
+
+    Existing calls with three arguments continue working.
+    """
+
     if role not in ("user", "assistant"):
         raise ValueError("Invalid message role.")
+
+    if role == "assistant":
+        if answer_mode not in VALID_ANSWER_MODES:
+            raise ValueError(
+                f"Invalid answer mode: {answer_mode}. "
+                f"Supported modes: {', '.join(VALID_ANSWER_MODES)}"
+            )
+
+    else:
+        answer_mode = None
+        engine = None
 
     conversation = get_conversation(conversation_id)
 
@@ -227,11 +270,13 @@ def append_message(
         "role": role,
         "content": str(content),
         "created_at": get_timestamp(),
+        "answer_mode": answer_mode,
+        "engine": engine,
     }
 
     conversation.setdefault("messages", []).append(message)
 
-    # Generate the title from the first user message.
+    # Generate title from the first user message.
     if (
         role == "user"
         and conversation.get("title") == "New Chat"
