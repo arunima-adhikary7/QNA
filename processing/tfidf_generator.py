@@ -174,6 +174,50 @@ def meaningful_query_terms(question):
     ]
 
 
+def normalize_match_term(term):
+
+    term = str(term or "").lower()
+
+    if term in {
+        "resolution",
+        "resolutions",
+        "resolved",
+        "resolving",
+        "resolves",
+    }:
+        return "resolve"
+
+    if term.startswith("timeline"):
+        return "time"
+
+    if len(term) > 4 and term.endswith("ies"):
+        return term[:-3] + "y"
+
+    if len(term) > 5 and term.endswith("ing"):
+        root = term[:-3]
+
+        if root.endswith("v"):
+            return root + "e"
+
+        if len(root) > 2 and root[-1] == root[-2]:
+            return root[:-1]
+
+        return root
+
+    if len(term) > 4 and term.endswith("ed"):
+        root = term[:-2]
+
+        if root.endswith("v"):
+            return root + "e"
+
+        return root
+
+    if len(term) > 3 and term.endswith("s"):
+        return term[:-1]
+
+    return term
+
+
 def split_into_paragraphs(text):
     return [
         paragraph.strip()
@@ -519,9 +563,10 @@ def calculate_weighted_query_coverage(
     if not query_terms:
         query_terms = tokenize_terms(question)
 
-    candidate_terms = set(
-        tokenize_terms(candidate_text)
-    )
+    candidate_terms = {
+        normalize_match_term(term)
+        for term in tokenize_terms(candidate_text)
+    }
 
     if not query_terms:
         return 0.0
@@ -538,17 +583,25 @@ def calculate_weighted_query_coverage(
         for term in unique_terms:
 
             if term in vocabulary:
-                weights[term] = float(
+                weight = float(
                     idf_values[vocabulary[term]]
                 )
             else:
-                weights[term] = 1.0
+                weight = 1.0
+
+            normalized_term = normalize_match_term(term)
+            weights[normalized_term] = max(
+                weights.get(normalized_term, 0.0),
+                weight
+            )
 
     else:
-        weights = {
-            term: 1.0
-            for term in unique_terms
-        }
+        weights = {}
+
+        for term in unique_terms:
+
+            normalized_term = normalize_match_term(term)
+            weights[normalized_term] = 1.0
 
     total_weight = sum(weights.values())
 
@@ -1244,41 +1297,104 @@ def extract_table_blocks(text):
             index += 1
             continue
 
-        start = index
-        end = index
-
-        structured_count = 0
+        row_indices = [index]
+        end = index + 1
 
         while end < len(lines):
 
-            line = lines[end]
+            next_row = end
+            blank_count = 0
+            gap_lines = []
+
+            while next_row < len(lines) and not is_structured_table_row(
+                lines[next_row]
+            ):
+
+                gap_line = lines[next_row]
+
+                if get_heading_information(gap_line):
+                    break
+
+                if gap_line.strip():
+                    gap_lines.append(gap_line.strip())
+                else:
+                    blank_count += 1
+
+                if blank_count > 2 or len(gap_lines) > 3:
+                    break
+
+                next_row += 1
 
             if (
-                end > index
-                and get_heading_information(line)
+                next_row >= len(lines)
+                or blank_count > 2
+                or len(gap_lines) > 3
             ):
                 break
 
-            if not line.strip():
+            if get_heading_information(lines[next_row]):
                 break
 
-            if is_structured_table_row(line):
-                structured_count += 1
+            if any(
+                re.search(r"[.!?]\s*$", line)
+                for line in gap_lines
+            ):
+                break
 
-            end += 1
+            if not is_structured_table_row(lines[next_row]):
+                break
 
-        if structured_count >= 2:
+            row_indices.append(next_row)
+            end = next_row + 1
+
+        if len(row_indices) >= 2:
+
+            start = row_indices[0]
+            last_row = row_indices[-1]
+            heading_lines = []
+
+            heading_index = start - 1
+            blank_lines = 0
+
+            while (
+                heading_index >= 0
+                and len(heading_lines) < 3
+            ):
+                previous_line = lines[heading_index].strip()
+
+                if not previous_line:
+                    if heading_lines or blank_lines >= 2:
+                        break
+
+                    blank_lines += 1
+                    heading_index -= 1
+                    continue
+
+                if (
+                    is_structured_table_row(previous_line)
+                    or get_heading_information(previous_line)
+                    or len(previous_line) > 160
+                    or len(previous_line.split()) > 10
+                    or re.search(r"[.!?]", previous_line)
+                ):
+                    break
+
+                heading_lines.append(previous_line)
+                heading_index -= 1
+
+            heading = "\n".join(reversed(heading_lines))
 
             block_text = "\n".join(
-                lines[start:end]
+                lines[start:last_row + 1]
             ).strip()
 
             if len(block_text) >= 20:
 
                 blocks.append({
                     "text": block_text,
+                    "heading": heading,
                     "start_line": start,
-                    "end_line": end - 1
+                    "end_line": last_row
                 })
 
         index = max(end, index + 1)
@@ -1473,6 +1589,16 @@ def add_candidate(
         "coverage": coverage,
 
         "heading_score": heading_score,
+
+        "heading_coverage": (
+            calculate_weighted_query_coverage(
+                question,
+                heading,
+                vectorizer
+            )
+            if heading
+            else 0.0
+        ),
 
         "method": kind,
 
@@ -1709,13 +1835,19 @@ def build_candidates(
                 document
             )
 
+            answer = block["text"]
+
+            if block["heading"]:
+                answer = block["heading"] + "\n" + answer
+
             add_candidate(
                 candidates,
                 question,
-                block["text"],
+                answer,
                 chunks,
                 vectorizer,
-                "TABLE_BLOCK"
+                "TABLE_BLOCK",
+                heading=block["heading"]
             )
 
     # -----------------------------------------------------
@@ -1853,6 +1985,23 @@ def count_list_items(text):
     )
 
 
+def candidate_structure_priority(candidate):
+
+    if (
+        candidate["method"] == "FAQ"
+        and candidate["heading_coverage"] >= 0.25
+    ):
+        return 1
+
+    if (
+        candidate["method"] == "TABLE_BLOCK"
+        and candidate["coverage"] >= 0.20
+    ):
+        return 1
+
+    return 0
+
+
 def select_best_candidate(candidates):
 
     if not candidates:
@@ -1862,6 +2011,8 @@ def select_best_candidate(candidates):
     # sections can contain every query term but the wrong answer.
     candidates.sort(
         key=lambda candidate: (
+            candidate_structure_priority(candidate),
+            candidate["heading_coverage"],
             candidate["heading_score"],
             candidate["coverage"],
             candidate["score"],
@@ -1892,6 +2043,10 @@ def select_best_candidate(candidates):
         if (
             score_difference <= 0.035
             and candidate_list_count > best_list_count
+            and candidate_structure_priority(candidate)
+            == candidate_structure_priority(best)
+            and candidate["heading_coverage"]
+            >= best["heading_coverage"] * 0.98
             and candidate["heading_score"] >= best["heading_score"] * 0.98
             and candidate["coverage"] >= best["coverage"] * 0.98
         ):

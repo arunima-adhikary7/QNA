@@ -1,6 +1,8 @@
 from processing.tfidf_generator import (
+    calculate_weighted_query_coverage,
     extract_faq_pairs,
     extract_heading_sections,
+    extract_table_blocks,
     select_best_candidate,
 )
 
@@ -11,6 +13,7 @@ def make_candidate(
     coverage,
     length=100,
     heading_score=0.0,
+    heading_coverage=0.0,
     method="PARAGRAPH",
 ):
     return {
@@ -18,6 +21,7 @@ def make_candidate(
         "score": score,
         "coverage": coverage,
         "heading_score": heading_score,
+        "heading_coverage": heading_coverage,
         "length": length,
         "method": method,
     }
@@ -66,6 +70,7 @@ def test_prefers_faq_answer_over_a_short_matching_line():
         score=0.70,
         coverage=1.0,
         heading_score=0.9,
+        heading_coverage=1.0,
         method="FAQ",
     )
 
@@ -80,6 +85,7 @@ def test_prefers_matching_faq_over_broad_parent_section():
         score=0.485,
         coverage=1.0,
         heading_score=0.1,
+        heading_coverage=0.0,
         method="HEADING_SECTION",
     )
     matching_faq = make_candidate(
@@ -87,6 +93,7 @@ def test_prefers_matching_faq_over_broad_parent_section():
         score=0.47,
         coverage=0.59,
         heading_score=1.0,
+        heading_coverage=1.0,
         method="FAQ",
     )
 
@@ -99,12 +106,14 @@ def test_list_completeness_tiebreaker_requires_similar_heading_match():
         score=0.80,
         coverage=1.0,
         heading_score=1.0,
+        heading_coverage=1.0,
     )
     complete_list = make_candidate(
         "a. First item\nb. Second item",
         score=0.78,
         coverage=1.0,
         heading_score=1.0,
+        heading_coverage=1.0,
     )
 
     assert select_best_candidate([short_answer, complete_list]) is complete_list
@@ -198,3 +207,98 @@ def test_heading_section_keeps_wrapped_types_description():
     assert "a. Liability Only Policy" in section["text"]
     assert "b. Package Policy" in section["text"]
     assert "What Motor Insurance excludes" not in section["text"]
+
+
+def test_extract_table_block_groups_rows_separated_by_blank_lines():
+    text = (
+        "Grievances\n\n"
+        "Acknowledge a grievance                       3 days\n\n"
+        "Resolve a grievance                           15 days\n\n"
+        "5. If you have a grievance:"
+    )
+
+    block = next(
+        block
+        for block in extract_table_blocks(text)
+        if "Acknowledge a grievance" in block["text"]
+    )
+
+    assert block["heading"] == "Grievances"
+    assert "Resolve a grievance" in block["text"]
+    assert "15 days" in block["text"]
+
+
+def test_extract_table_block_keeps_title_and_wrapped_rows():
+    text = (
+        "Policyholder Servicing Turnaround Times\n"
+        "as prescribed by IRDA\n\n"
+        "Service                              Maximum\n"
+        "Turn Around Time\n\n"
+        "General\n\n"
+        "Processing of Proposal and Communication        15 days\n"
+        "of decisions including requirements/issue\n"
+        "of Policy /Cancellations\n\n"
+        "Grievances\n\n"
+        "Acknowledge a grievance                       3 days\n\n"
+        "Resolve a grievance                           15 days\n\n"
+        "5. If you have a grievance:"
+    )
+
+    block = next(
+        block
+        for block in extract_table_blocks(text)
+        if "Resolve a grievance" in block["text"]
+    )
+
+    assert "Policyholder Servicing Turnaround Times" in block["heading"]
+    assert "Processing of Proposal and Communication" in block["text"]
+    assert "Resolve a grievance" in block["text"]
+
+
+def test_table_block_does_not_treat_sentence_as_its_title():
+    text = (
+        "The premium is due on time. No insurer offers a grace period.\n\n"
+        "Service                              Maximum time\n\n"
+        "Resolve a grievance                           15 days\n\n"
+        "5. If you have a grievance:"
+    )
+
+    block = next(
+        block
+        for block in extract_table_blocks(text)
+        if "Resolve a grievance" in block["text"]
+    )
+
+    assert block["heading"] == ""
+
+
+def test_relevant_table_candidate_beats_unrelated_faq():
+    broad_faq = make_candidate(
+        "A large FAQ passage that includes many common terms.",
+        score=0.6,
+        coverage=0.9,
+        heading_score=0.0,
+        heading_coverage=0.0,
+        method="HEADING_SECTION",
+    )
+    table = make_candidate(
+        "Grievances\nAcknowledge a grievance 3 days\n"
+        "Resolve a grievance 15 days",
+        score=0.3,
+        coverage=0.5,
+        method="TABLE_BLOCK",
+    )
+
+    assert select_best_candidate([broad_faq, table]) is table
+
+
+def test_table_coverage_matches_common_word_forms():
+    coverage = calculate_weighted_query_coverage(
+        "What are grievance resolution timelines?",
+        "Grievances\n"
+        "Acknowledge a grievance 3 days\n"
+        "Resolve a grievance 15 days\n"
+        "Turn Around Times",
+    )
+
+    assert coverage == 1.0
