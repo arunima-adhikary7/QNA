@@ -293,26 +293,31 @@ def is_comprehensive_table_question(question):
 
     return any(phrase in question for phrase in phrases)
 
-
 def is_table_question(question):
-    question = str(question or "").lower()
+    question = re.sub(
+        r"\s+",
+        " ",
+        str(question or "").lower()
+    ).strip()
 
-    keywords = [
-        "table",
-        "rows",
-        "columns",
-        "turnaround time",
-        "turn around time",
-        "maximum time",
-        "time limit",
-        "deadline",
-        "category",
-        "categories"
+    patterns = [
+        r"\btable\b",
+        r"\brows?\b",
+        r"\bcolumns?\b",
+        r"\bturnaround time\b",
+        r"\bturn around time\b",
+        r"\bmaximum time\b",
+        r"\btime limit\b",
+        r"\bdeadline\b",
+        r"\bhow many days\b",
+        r"\bwithin how many days\b",
+        r"\btime period\b",
     ]
 
-    return any(keyword in question for keyword in keywords)
-
-
+    return any(
+        re.search(pattern, question)
+        for pattern in patterns
+    )
 # ============================================================
 # SYSTEM PROMPT
 # ============================================================

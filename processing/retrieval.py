@@ -33,7 +33,7 @@ RRF_K = 60
 
 CHUNK_KEY_PREFIX = "pdf:chunk:"
 
-MAX_ADJACENT_CHUNKS = 1
+MAX_ADJACENT_CHUNKS = 0
 
 # Generic ranking weights. These are algorithm parameters,
 # not document-specific keywords or answer rules.

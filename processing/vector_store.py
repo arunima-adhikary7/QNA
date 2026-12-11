@@ -37,6 +37,9 @@ CHUNK_OVERLAP = 300
 
 MAX_FAQ_SIZE = 2400
 
+# Keep normal-sized tables together.
+MAX_TABLE_SIZE = 6000
+
 VECTOR_DB_DIR = PROJECT_ROOT / "vector_db"
 CHUNK_OUTPUT_DIR = PROJECT_ROOT / "parsed_output" / "chunks"
 
@@ -54,16 +57,223 @@ EF_CONSTRUCTION = 200
 MIN_BOUNDARY_RATIO = 0.50
 
 
-# FAQ question markers.
+# =========================================================
+# FAQ DETECTION
+# =========================================================
+
 QUESTION_PATTERN = re.compile(
-    r"(?im)^\s*(?:Q(?:uestion)?\.?\s*[:.]?\s*|"
-    r"\d+[.)]\s*)(?=\S)"
+    r"(?im)^\s*(?:Q(?:uestion)?\.?\s*[:.]?\s*|\d+[.)]\s*)(?=\S)"
 )
 
-# FAQ answer markers.
 ANSWER_PATTERN = re.compile(
     r"(?im)^\s*(?:Ans(?:wer)?\.?\s*[:.]?\s*)"
 )
+
+
+# =========================================================
+# TABLE DETECTION
+# =========================================================
+
+TABLE_HEADING_PATTERN = re.compile(
+    r"(?i)^\s*(?:"
+    r"table\s*[-.:]?\s*\d*|"
+    r"annexure|"
+    r"schedule|"
+    r"statement|"
+    r"category|"
+    r"maximum\s+time|"
+    r"turnaround\s+time|"
+    r"premium\s+rates|"
+    r"coverage|"
+    r"benefits|"
+    r"limits|"
+    r"deductibles"
+    r")\b"
+)
+
+OPTION_PATTERN = re.compile(
+    r"(?i)^\s*(?:"
+    r"[A-E][.)]\s+|"
+    r"\([A-E]\)\s+"
+    r")\S+"
+)
+
+TABLE_ROW_LABEL_PATTERN = re.compile(
+    r"^\s*(?:"
+    r"[A-E][.)]|"
+    r"\([A-E]\)|"
+    r"\d+[.)]"
+    r")\s+\S+"
+)
+
+
+def is_table_like_line(line):
+    """
+    Detect common text representations of PDF tables.
+
+    Supports:
+    - Pipe-separated rows.
+    - Tab-separated rows.
+    - Rows separated by multiple spaces.
+    - A/B/C/D/E option rows.
+    - Numbered table rows.
+
+    A single numbered or lettered line is not enough
+    to classify a document section as a table.
+    """
+
+    line = line.strip()
+
+    if not line:
+        return False
+
+    if "|" in line:
+        return len([
+            part for part in line.split("|")
+            if part.strip()
+        ]) >= 2
+
+    if "\t" in line:
+        return len([
+            part for part in line.split("\t")
+            if part.strip()
+        ]) >= 2
+
+    columns = re.split(r"\s{2,}", line)
+
+    if len(columns) >= 2:
+        return True
+
+    if TABLE_ROW_LABEL_PATTERN.match(line):
+        return True
+
+    return False
+
+
+def find_table_units(text):
+    """
+    Detect consecutive table-like lines.
+
+    A short preceding line may be included as the table heading.
+    Table rows are retained in their original order.
+    """
+
+    lines = text.splitlines(keepends=True)
+
+    line_positions = []
+    position = 0
+
+    for line in lines:
+        line_positions.append({
+            "text": line,
+            "start": position,
+            "end": position + len(line),
+        })
+        position += len(line)
+
+    table_groups = []
+    current_group = []
+
+    for item in line_positions:
+
+        if is_table_like_line(item["text"]):
+
+            current_group.append(item)
+
+        else:
+
+            if len(current_group) >= 2:
+                table_groups.append(current_group)
+
+            current_group = []
+
+    if len(current_group) >= 2:
+        table_groups.append(current_group)
+
+    tables = []
+
+    for group in table_groups:
+
+        first = group[0]
+        last = group[-1]
+
+        start = first["start"]
+        end = last["end"]
+
+        # Include a short preceding heading if available.
+        previous_lines = [
+            item for item in line_positions
+            if item["end"] <= start
+        ]
+
+        if previous_lines:
+
+            previous = previous_lines[-1]
+            previous_text = previous["text"].strip()
+
+            if (
+                previous_text
+                and len(previous_text) <= 150
+                and not is_table_like_line(previous_text)
+            ):
+
+                start = previous["start"]
+
+        table_text = text[start:end].strip()
+
+        if not table_text:
+            continue
+
+        tables.append({
+            "start": start,
+            "end": end,
+            "text": table_text,
+            "type": "table",
+        })
+
+    # Remove overlapping table detections.
+    unique_tables = []
+
+    for table in tables:
+
+        if unique_tables and table["start"] < unique_tables[-1]["end"]:
+
+            if table["end"] > unique_tables[-1]["end"]:
+                unique_tables[-1]["end"] = table["end"]
+                unique_tables[-1]["text"] = text[
+                    unique_tables[-1]["start"]:table["end"]
+                ].strip()
+
+        else:
+            unique_tables.append(table)
+
+    print(
+        f"[VECTOR] Detected {len(unique_tables)} possible table regions."
+    )
+
+    return unique_tables
+
+
+def extract_table_heading(table_text):
+    """
+    Extract a short heading from the beginning of a table.
+    """
+
+    lines = [
+        line.strip()
+        for line in table_text.splitlines()
+        if line.strip()
+    ]
+
+    if not lines:
+        return ""
+
+    first_line = lines[0]
+
+    if len(first_line) <= 150:
+        return first_line
+
+    return ""
 
 
 # =========================================================
@@ -149,9 +359,7 @@ def ensure_vector_index():
 
         if "already exists" in str(error).lower():
 
-            print(
-                "[VECTOR] Redis vector index already exists."
-            )
+            print("[VECTOR] Redis vector index already exists.")
 
         else:
             raise
@@ -259,7 +467,6 @@ def get_page_text(page):
         value = page.get(key)
 
         if isinstance(value, str) and value.strip():
-
             return value.strip()
 
     return ""
@@ -271,10 +478,8 @@ def get_page_text(page):
 
 def get_document_pages(document):
     """
-    Always prefer logical pages.
-
-    Physical pages can contain mixed two-column text.
-    Logical pages contain the separated column content.
+    Prefer logical pages because physical pages may contain
+    mixed two-column text.
     """
 
     logical_pages = document.get("logical_pages")
@@ -353,21 +558,18 @@ def prepare_document_text(document):
             )
         )
 
-        side = page.get("side")
-
         page_references.append({
             "start": start,
             "end": end,
             "physical_page_number": physical_page,
             "logical_page_number": logical_page,
-            "side": side,
+            "side": page.get("side"),
         })
 
     text = "".join(combined_text)
 
     print(
-        f"[VECTOR] Prepared {len(page_references)} "
-        f"page references."
+        f"[VECTOR] Prepared {len(page_references)} page references."
     )
 
     print(
@@ -382,14 +584,6 @@ def prepare_document_text(document):
 # =========================================================
 
 def find_faq_units(text):
-    """
-    Identify individual FAQ question-and-answer units.
-
-    Each unit starts at a question marker and ends immediately
-    before the next question marker.
-
-    This is used to keep different FAQs in separate chunks.
-    """
 
     question_matches = list(
         QUESTION_PATTERN.finditer(text)
@@ -437,7 +631,7 @@ def find_faq_units(text):
             "start": actual_start,
             "end": actual_end,
             "text": text[actual_start:actual_end],
-            "has_answer": True,
+            "type": "faq",
         })
 
     print(
@@ -467,7 +661,6 @@ def find_chunk_end(text, start, hard_end):
     )
 
     if newline_boundary >= minimum_boundary:
-
         return newline_boundary + 1
 
     space_boundary = text.rfind(
@@ -488,7 +681,6 @@ def find_chunk_end(text, start, hard_end):
     )
 
     if boundary >= minimum_boundary:
-
         return boundary + 1
 
     return hard_end
@@ -534,7 +726,6 @@ def find_next_chunk_start(
             and not text[next_start - 1].isspace()
             and not text[next_start].isspace()
         ):
-
             next_start += 1
 
     if next_start <= current_start:
@@ -557,11 +748,6 @@ def split_text_region(
     chunk_size=CHUNK_SIZE,
     overlap=CHUNK_OVERLAP,
 ):
-    """
-    Split non-FAQ text into normal overlapping chunks.
-
-    Returns original document character offsets.
-    """
 
     chunks = []
 
@@ -602,11 +788,10 @@ def split_text_region(
         if actual_end > actual_start:
 
             chunks.append({
-                "text": text[
-                    actual_start:actual_end
-                ],
+                "text": text[actual_start:actual_end],
                 "start": actual_start,
                 "end": actual_end,
+                "type": "text",
             })
 
         if end >= region_end:
@@ -631,7 +816,7 @@ def split_text_region(
 
 
 # =========================================================
-# SPLIT OVERSIZED FAQ
+# SPLIT LARGE FAQ
 # =========================================================
 
 def split_large_faq_unit(
@@ -641,17 +826,10 @@ def split_large_faq_unit(
     chunk_size=CHUNK_SIZE,
     overlap=CHUNK_OVERLAP,
 ):
-    """
-    Split only exceptionally long FAQ entries.
-
-    The first chunk includes the FAQ question and answer
-    heading whenever possible.
-    """
 
     segments = []
 
     current_start = start
-
     first_segment = True
 
     while current_start < end:
@@ -692,10 +870,7 @@ def split_large_faq_unit(
 
                 if current_end < minimum_answer_end:
 
-                    current_end = min(
-                        end,
-                        minimum_answer_end,
-                    )
+                    current_end = minimum_answer_end
 
                     if current_end < end:
 
@@ -724,11 +899,10 @@ def split_large_faq_unit(
         if actual_end > actual_start:
 
             segments.append({
-                "text": text[
-                    actual_start:actual_end
-                ],
+                "text": text[actual_start:actual_end],
                 "start": actual_start,
                 "end": actual_end,
+                "type": "faq",
             })
 
         if current_end >= end:
@@ -745,10 +919,166 @@ def split_large_faq_unit(
             next_start = current_end
 
         current_start = next_start
-
         first_segment = False
 
     return segments
+
+
+# =========================================================
+# SPLIT LARGE TABLE
+# =========================================================
+
+def split_large_table(
+    text,
+    start,
+    end,
+    chunk_size=CHUNK_SIZE,
+):
+    """
+    Split large tables by complete lines, not arbitrary
+    character positions.
+
+    The heading is repeated in each table chunk so that
+    a query containing only the heading can retrieve
+    the corresponding table sections.
+
+    A/B/C/D/E labels remain attached to their original rows.
+    """
+
+    table_text = text[start:end]
+
+    lines = table_text.splitlines(keepends=True)
+
+    if not lines:
+        return []
+
+    heading = extract_table_heading(table_text)
+
+    chunks = []
+
+    current_lines = []
+    current_length = 0
+
+    current_start = start
+    position = start
+
+    for line in lines:
+
+        line_length = len(line)
+
+        # Never split a row.
+        if (
+            current_lines
+            and current_length + line_length > chunk_size
+        ):
+
+            body = "".join(current_lines).strip()
+
+            output_text = body
+
+            if heading and heading not in body:
+                output_text = heading + "\n" + body
+
+            chunks.append({
+                "text": output_text,
+                "start": current_start,
+                "end": position,
+                "type": "table",
+                "table_heading": heading,
+            })
+
+            current_lines = []
+            current_length = 0
+            current_start = position
+
+        current_lines.append(line)
+        current_length += line_length
+
+        position += line_length
+
+    if current_lines:
+
+        body = "".join(current_lines).strip()
+
+        output_text = body
+
+        if heading and heading not in body:
+            output_text = heading + "\n" + body
+
+        chunks.append({
+            "text": output_text,
+            "start": current_start,
+            "end": end,
+            "type": "table",
+            "table_heading": heading,
+        })
+
+    print(
+        f"[VECTOR] Split large table into {len(chunks)} chunks."
+    )
+
+    return chunks
+
+
+# =========================================================
+# BUILD PROTECTED REGIONS
+# =========================================================
+
+def get_protected_regions(text):
+    """
+    Combine FAQ and table regions.
+
+    FAQ regions take priority when a table appears inside
+    an FAQ answer, because the FAQ should remain together
+    whenever possible.
+    """
+
+    faq_units = find_faq_units(text)
+    table_units = find_table_units(text)
+
+    regions = list(faq_units)
+
+    for table in table_units:
+
+        overlaps_faq = any(
+            table["start"] < faq["end"]
+            and table["end"] > faq["start"]
+            for faq in faq_units
+        )
+
+        if not overlaps_faq:
+            regions.append(table)
+
+    regions.sort(
+        key=lambda item: (
+            item["start"],
+            item["end"],
+        )
+    )
+
+    # Remove overlapping regions.
+    final_regions = []
+
+    for region in regions:
+
+        if not final_regions:
+
+            final_regions.append(region)
+            continue
+
+        previous = final_regions[-1]
+
+        if region["start"] < previous["end"]:
+
+            # Prefer the FAQ region when overlap occurs.
+            if region["type"] == "faq":
+                final_regions[-1] = region
+
+            continue
+
+        final_regions.append(region)
+
+    return final_regions
 
 
 # =========================================================
@@ -761,39 +1091,35 @@ def split_document_text(
     overlap=CHUNK_OVERLAP,
 ):
     """
-    FAQ-aware document chunking.
+    Table-aware and FAQ-aware chunking.
 
-    Rules:
-
-    1. Each FAQ gets its own chunk whenever possible.
-    2. Different FAQs are never combined into one FAQ chunk.
-    3. Very long FAQs are split only when necessary.
-    4. Non-FAQ text is chunked separately.
-    5. Original character offsets are preserved.
+    1. FAQ entries stay together whenever possible.
+    2. Tables stay together whenever possible.
+    3. Large tables are split only between rows.
+    4. Table headings are repeated in large-table chunks.
+    5. A-E option labels remain attached to their rows.
+    6. Normal text uses overlapping chunks.
+    7. Original character offsets are preserved.
     """
 
     if not isinstance(text, str) or not text.strip():
         return []
 
     if chunk_size <= 0:
-
-        raise ValueError(
-            "chunk_size must be positive."
-        )
+        raise ValueError("chunk_size must be positive.")
 
     if overlap < 0 or overlap >= chunk_size:
-
         raise ValueError(
             "overlap must be >= 0 and smaller than chunk_size."
         )
 
-    faq_units = find_faq_units(text)
+    protected_regions = get_protected_regions(text)
 
-    if not faq_units:
+    if not protected_regions:
 
         print(
-            "[VECTOR] No FAQ units detected. "
-            "Using normal text chunking."
+            "[VECTOR] No FAQ or table regions detected. "
+            "Using normal chunking."
         )
 
         return split_text_region(
@@ -805,76 +1131,119 @@ def split_document_text(
         )
 
     chunks = []
-
     current_position = 0
 
-    for faq in faq_units:
+    for region in protected_regions:
 
-        faq_start = faq["start"]
-        faq_end = faq["end"]
+        region_start = region["start"]
+        region_end = region["end"]
 
-        # Chunk text before this FAQ separately.
-        if faq_start > current_position:
+        # Normal text before protected region.
+        if region_start > current_position:
 
-            normal_chunks = split_text_region(
-                text=text,
-                region_start=current_position,
-                region_end=faq_start,
-                chunk_size=chunk_size,
-                overlap=overlap,
+            chunks.extend(
+                split_text_region(
+                    text=text,
+                    region_start=current_position,
+                    region_end=region_start,
+                    chunk_size=chunk_size,
+                    overlap=overlap,
+                )
             )
 
-            chunks.extend(normal_chunks)
+        region_length = region_end - region_start
 
-        faq_length = faq_end - faq_start
+        if region["type"] == "faq":
 
-        if faq_length <= MAX_FAQ_SIZE:
+            if region_length <= MAX_FAQ_SIZE:
 
-            # Keep the complete FAQ as one chunk.
-            chunks.append({
-                "text": text[faq_start:faq_end].strip(),
-                "start": faq_start,
-                "end": faq_end,
-            })
+                chunks.append({
+                    "text": text[
+                        region_start:region_end
+                    ].strip(),
+                    "start": region_start,
+                    "end": region_end,
+                    "type": "faq",
+                })
 
-            print(
-                "[VECTOR] Kept FAQ as one chunk:",
-                f"{faq_length} characters."
-            )
+                print(
+                    "[VECTOR] Kept FAQ together:",
+                    region_length,
+                    "characters.",
+                )
 
-        else:
+            else:
 
-            print(
-                "[VECTOR] Splitting oversized FAQ:",
-                f"{faq_length} characters."
-            )
+                print(
+                    "[VECTOR] Splitting oversized FAQ:",
+                    region_length,
+                    "characters.",
+                )
 
-            faq_chunks = split_large_faq_unit(
-                text=text,
-                start=faq_start,
-                end=faq_end,
-                chunk_size=chunk_size,
-                overlap=overlap,
-            )
+                chunks.extend(
+                    split_large_faq_unit(
+                        text,
+                        region_start,
+                        region_end,
+                        chunk_size,
+                        overlap,
+                    )
+                )
 
-            chunks.extend(faq_chunks)
+        elif region["type"] == "table":
 
-        current_position = faq_end
+            if region_length <= MAX_TABLE_SIZE:
 
-    # Chunk remaining text after the final FAQ.
+                chunks.append({
+                    "text": text[
+                        region_start:region_end
+                    ].strip(),
+                    "start": region_start,
+                    "end": region_end,
+                    "type": "table",
+                    "table_heading": extract_table_heading(
+                        text[region_start:region_end]
+                    ),
+                })
+
+                print(
+                    "[VECTOR] Kept table together:",
+                    region_length,
+                    "characters.",
+                )
+
+            else:
+
+                print(
+                    "[VECTOR] Splitting large table:",
+                    region_length,
+                    "characters.",
+                )
+
+                chunks.extend(
+                    split_large_table(
+                        text,
+                        region_start,
+                        region_end,
+                        chunk_size,
+                    )
+                )
+
+        current_position = region_end
+
+    # Remaining text.
     if current_position < len(text):
 
-        remaining_chunks = split_text_region(
-            text=text,
-            region_start=current_position,
-            region_end=len(text),
-            chunk_size=chunk_size,
-            overlap=overlap,
+        chunks.extend(
+            split_text_region(
+                text=text,
+                region_start=current_position,
+                region_end=len(text),
+                chunk_size=chunk_size,
+                overlap=overlap,
+            )
         )
 
-        chunks.extend(remaining_chunks)
-
-    # Preserve document order.
     chunks.sort(
         key=lambda item: (
             item["start"],
@@ -882,7 +1251,7 @@ def split_document_text(
         )
     )
 
-    # Remove exact duplicates.
+    # Remove exact duplicate chunks.
     unique_chunks = []
     seen = set()
 
@@ -902,7 +1271,23 @@ def split_document_text(
 
     print(
         "[VECTOR] Final chunks:",
-        len(unique_chunks)
+        len(unique_chunks),
+    )
+
+    print(
+        "[VECTOR] Table chunks:",
+        sum(
+            1 for chunk in unique_chunks
+            if chunk.get("type") == "table"
+        ),
+    )
+
+    print(
+        "[VECTOR] FAQ chunks:",
+        sum(
+            1 for chunk in unique_chunks
+            if chunk.get("type") == "faq"
+        ),
     )
 
     return unique_chunks
@@ -1046,6 +1431,13 @@ def create_document_chunks(
 
             "end_character": raw_chunk["end"],
 
+            "chunk_type": raw_chunk.get("type", "text"),
+
+            "table_heading": raw_chunk.get(
+                "table_heading",
+                "",
+            ),
+
         })
 
     print(
@@ -1119,7 +1511,6 @@ def delete_document_vectors(document_id):
     )
 
     deleted_count = 0
-
     batch = []
 
     for key in client.scan_iter(
@@ -1132,11 +1523,9 @@ def delete_document_vectors(document_id):
         if len(batch) >= 500:
 
             deleted_count += client.delete(*batch)
-
             batch.clear()
 
     if batch:
-
         deleted_count += client.delete(*batch)
 
     return deleted_count
@@ -1267,7 +1656,8 @@ def store_embeddings(
 
     document_id = chunks[0]["document_id"]
 
-    # Prepare all embeddings before deleting old vectors.
+    # Generate and validate all embeddings before
+    # deleting the existing document vectors.
     prepared_batches = []
 
     print(
@@ -1306,7 +1696,7 @@ def store_embeddings(
             (batch, validated_embeddings)
         )
 
-    # Delete previous vectors only after successful embedding creation.
+    # Delete old vectors only after successful embedding creation.
     deleted_count = delete_document_vectors(
         document_id
     )
@@ -1419,6 +1809,16 @@ def run_vector_pipeline(json_path):
 
         "vectors_stored": stored_count,
 
+        "table_chunks": sum(
+            1 for chunk in chunks
+            if chunk.get("chunk_type") == "table"
+        ),
+
+        "faq_chunks": sum(
+            1 for chunk in chunks
+            if chunk.get("chunk_type") == "faq"
+        ),
+
         "chunk_output": str(chunk_file),
 
         "vector_database": "Redis Stack",
@@ -1431,6 +1831,8 @@ def run_vector_pipeline(json_path):
 
         "max_faq_size": MAX_FAQ_SIZE,
 
+        "max_table_size": MAX_TABLE_SIZE,
+
         "elapsed_seconds": round(elapsed, 2),
 
     }
@@ -1440,7 +1842,6 @@ def run_vector_pipeline(json_path):
     )
 
     for key, value in result.items():
-
         print(f"{key}: {value}")
 
     print(

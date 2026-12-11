@@ -24,12 +24,12 @@ MIN_FAQ_SIMILARITY = 0.28
 MIN_FAQ_COVERAGE = 0.65
 
 MIN_HEADING_SIMILARITY = 0.12
-MIN_HEADING_COVERAGE = 0.50
+MIN_HEADING_COVERAGE = 0.35
 
 MIN_PASSAGE_SIMILARITY = 0.025
 
 MIN_CROSS_CHUNK_SIMILARITY = 0.15
-MIN_CROSS_CHUNK_COVERAGE = 0.70
+MIN_CROSS_CHUNK_COVERAGE = 0.50
 
 IDF_MIN_RATIO = 0.35
 
@@ -40,8 +40,29 @@ TFIDF_MAX_DF = 0.80
 MAX_ANSWER_LENGTH = 5000
 EXACT_PHRASE_BONUS = 0.15
 
-CROSS_CHUNK_WINDOW_SIZES = (2, 3)
+CROSS_CHUNK_WINDOW_SIZES = (2, 3, 4)
 MAX_CROSS_CHUNK_CANDIDATES = 500
+
+MAX_PASSAGE_SEARCH_CHUNKS = 20
+
+MIN_SECTION_BODY_LENGTH = 20
+
+TABLE_KEYWORDS = (
+    "turnaround",
+    "policyholder",
+    "servicing",
+    "time",
+    "days",
+    "working days",
+    "business days",
+    "hours",
+    "claim",
+    "settlement",
+    "grievance",
+    "complaint",
+    "premium",
+    "refund",
+)
 
 
 # =========================================================
@@ -90,19 +111,6 @@ def safe_chunk_index(chunk):
 # =========================================================
 
 def remove_page_number_lines(text):
-    """
-    Remove standalone PDF page-number lines.
-
-    Examples removed:
-        10
-        11
-        Page 10
-        Page 10 of 25
-        - 10 -
-        | 10 |
-
-    Numbers inside normal sentences are preserved.
-    """
 
     if not isinstance(text, str):
         return ""
@@ -117,18 +125,15 @@ def remove_page_number_lines(text):
             cleaned_lines.append(line)
             continue
 
-        # Standalone page number: 10
         if re.fullmatch(r"\d{1,4}", value):
             continue
 
-        # Page 10 or Page 10 of 25
         if re.fullmatch(
             r"(?i)page\s+\d{1,4}(?:\s+of\s+\d{1,4})?",
             value,
         ):
             continue
 
-        # - 10 -, | 10 |, – 10 –
         if re.fullmatch(
             r"[-|–—]\s*\d{1,4}\s*[-|–—]",
             value,
@@ -206,15 +211,13 @@ def load_chunks_from_redis():
         )
     )
 
-    print(
-        f"[TFIDF] Loaded {len(documents)} chunks."
-    )
+    print(f"[TFIDF] Loaded {len(documents)} chunks.")
 
     return documents
 
 
 # =========================================================
-# RECONSTRUCT DOCUMENTS WITH CHUNK OFFSETS
+# RECONSTRUCT DOCUMENTS
 # =========================================================
 
 def reconstruct_documents(documents):
@@ -247,7 +250,6 @@ def reconstruct_documents(documents):
             chunk_text = chunk["text"]
 
             if combined_parts:
-
                 combined_parts.append("\n\n")
                 current_position += 2
 
@@ -371,19 +373,12 @@ def build_tfidf_index():
             _index_loaded = True
             _last_refresh_time = time.time()
 
-            print(
-                "[TFIDF] Index build error:",
-                error,
-            )
+            print("[TFIDF] Index build error:", error)
 
             return {
-
                 "status": "empty",
-
                 "chunks_indexed": 0,
-
                 "message": str(error),
-
             }
 
         _vectorizer = vectorizer
@@ -457,12 +452,15 @@ def clean_passage(text):
     text = text.replace("\r\n", "\n")
     text = text.replace("\r", "\n")
 
-    # Remove standalone PDF page-number lines.
     text = remove_page_number_lines(text)
 
     text = re.sub(r"\n{3,}", "\n\n", text)
 
-    text = re.sub(r"[ \t]+", " ", text)
+    # Preserve line breaks. Collapse spaces within each line only.
+    text = "\n".join(
+        re.sub(r"[ \t]+", " ", line)
+        for line in text.split("\n")
+    )
 
     return text.strip()
 
@@ -593,22 +591,14 @@ def calculate_weighted_query_coverage(
 
     idf = vectorizer.idf_
 
-    query_tokens = set(
-        analyzer(question)
-    )
+    query_tokens = set(analyzer(question))
 
-    candidate_tokens = set(
-        analyzer(candidate_text)
-    )
+    candidate_tokens = set(analyzer(candidate_text))
 
     query_tokens = {
-
         token
-
         for token in query_tokens
-
         if token in vocabulary
-
     }
 
     if not query_tokens:
@@ -708,6 +698,104 @@ def calculate_exact_phrase_bonus(
 
 
 # =========================================================
+# TABLE DETECTION
+# =========================================================
+
+def is_table_like_text(text):
+
+    if not isinstance(text, str):
+        return False
+
+    lines = [
+        line.strip()
+        for line in text.splitlines()
+        if line.strip()
+    ]
+
+    if len(lines) < 2:
+        return False
+
+    separator_count = sum(
+
+        1
+
+        for line in lines
+
+        if (
+            "|" in line
+            or "\t" in line
+            or re.search(r"\s{2,}", line)
+        )
+
+    )
+
+    numeric_count = sum(
+
+        1
+
+        for line in lines
+
+        if re.search(
+            r"\b\d+\s*(?:days?|hours?|working days?)\b",
+            line,
+            re.IGNORECASE,
+        )
+
+    )
+
+    return (
+        separator_count >= 2
+        or numeric_count >= 2
+    )
+
+
+def is_table_related_question(question):
+
+    question_lower = question.lower()
+
+    return any(
+        keyword in question_lower
+        for keyword in TABLE_KEYWORDS
+    )
+
+
+def table_content_score(text):
+
+    if not isinstance(text, str):
+        return 0.0
+
+    lines = [
+        line.strip()
+        for line in text.splitlines()
+        if line.strip()
+    ]
+
+    if not lines:
+        return 0.0
+
+    numeric_lines = sum(
+        1
+        for line in lines
+        if re.search(r"\d", line)
+    )
+
+    structured_lines = sum(
+        1
+        for line in lines
+        if (
+            "|" in line
+            or "\t" in line
+            or re.search(r"\s{2,}", line)
+        )
+    )
+
+    return (
+        numeric_lines * 0.15
+        + structured_lines * 0.10
+    )
+
+
+# =========================================================
 # HEADING DETECTION
 # =========================================================
 
@@ -718,65 +806,129 @@ def get_heading_information(line):
 
     line = line.strip()
 
-    if not line or len(line) > 180:
+    if not line:
         return None
 
-    # Markdown heading.
-    match = re.match(
-        r"^(#{1,6})\s+(.+?)\s*$",
+    normalized = re.sub(
+        r"\s+",
+        " ",
+        line,
+    ).strip().lower()
+
+    # These are table headers, not section headings.
+    ignored_table_headers = {
+        "service maximum",
+        "turn around time",
+        "service maximum turn around time",
+        "maximum turn around time",
+        "service",
+        "maximum",
+    }
+
+    if normalized in ignored_table_headers:
+        return None
+
+    # Ignore normal table rows containing turnaround values.
+    if re.search(
+        r"\b\d+\s*(?:days?|hours?)\b",
+        normalized,
+    ):
+        return None
+
+    # Markdown headings.
+    markdown_match = re.match(
+        r"^(#{1,6})\s+(.+)$",
         line,
     )
 
-    if match:
+    if markdown_match:
 
         return {
-            "title": match.group(2).strip(),
-            "level": len(match.group(1)),
+            "title": markdown_match.group(2).strip(),
+            "level": len(markdown_match.group(1)),
         }
 
-    # Numbered heading: 1. Introduction / 2.1 Coverage
-    match = re.match(
-        r"^(\d+(?:\.\d+)*\.?)\s+(.{2,150})$",
+    # Numbered headings: 1. Introduction, 5. If you have a grievance:
+    numbered_match = re.match(
+        r"^(\d+(?:\.\d+)*)(?:[.)])\s+(.+)$",
         line,
     )
 
-    if match:
+    if numbered_match:
+
+        number = numbered_match.group(1)
+
+        level = number.count(".") + 1
+
+        return {
+            "title": line,
+            "level": level,
+        }
+
+    # Explicit section labels.
+    targeted_patterns = (
+        r"policyholder servicing turnaround times",
+        r"turnaround time",
+        r"turnaround times",
+        r"servicing tats",
+        r"general insurance",
+        r"life insurance",
+        r"policyholder servicing",
+        r"grievances",
+    )
+
+    if any(
+        re.search(pattern, normalized)
+        for pattern in targeted_patterns
+    ):
 
         return {
             "title": line,
             "level": 2,
         }
 
-    # Bullet heading ending with colon.
-    match = re.match(
-        r"^[•●▪◦]\s*(.{2,150}?)\s*:\s*$",
-        line,
-    )
-
-    if match:
-
-        return {
-            "title": match.group(1).strip(),
-            "level": "bullet",
-        }
-
-    # Ordinary PDF heading ending with colon.
+    # Colon-style headings.
     if (
         line.endswith(":")
-        and len(line.split()) <= 15
-        and len(line) <= 150
+        and len(line) <= 120
+        and len(line.split()) <= 14
     ):
 
         return {
-            "title": line[:-1].strip(),
+            "title": line,
             "level": 2,
         }
 
-    # Short standalone uppercase headings.
+    # All-uppercase headings.
+    letters = [
+        character
+        for character in line
+        if character.isalpha()
+    ]
+
     if (
-        line.isupper()
-        and 2 <= len(line.split()) <= 12
+        len(letters) >= 3
+        and line == line.upper()
         and len(line) <= 120
+    ):
+
+        return {
+            "title": line,
+            "level": 2,
+        }
+
+    # Generic title-case headings.
+    words = line.split()
+
+    if (
+        len(words) >= 3
+        and len(line) <= 120
+        and not line.endswith((".", "?", "!", ";"))
+        and all(
+            word[0].isupper()
+            for word in words
+            if word and word[0].isalpha()
+        )
     ):
 
         return {
@@ -816,11 +968,7 @@ def extract_heading_sections(document_text):
     if not isinstance(document_text, str):
         return []
 
-    lines = document_text.replace(
-        "\r\n", "\n"
-    ).replace(
-        "\r", "\n"
-    ).split("\n")
+    lines = document_text.splitlines(keepends=True)
 
     sections = []
 
@@ -828,76 +976,90 @@ def extract_heading_sections(document_text):
     current_level = None
     current_body = []
 
-    def save_section():
+    current_start = 0
+    position = 0
+
+    def save_section(end_position):
+
+        nonlocal current_heading
+        nonlocal current_body
 
         if not current_heading:
             return
 
-        body = "\n".join(
-            current_body
-        ).strip()
+        body = "".join(current_body).strip()
 
-        if not body:
+        if len(body) < MIN_SECTION_BODY_LENGTH:
             return
+
+        heading_text = current_heading["title"]
+
+        section_text = clean_passage(
+            heading_text + "\n" + body
+        )
 
         sections.append({
 
-            "heading": current_heading["title"],
+            "heading": heading_text,
 
             "body": body,
 
-            "text": clean_passage(
-                current_heading["title"]
-                + "\n"
-                + body
-            ),
+            "text": section_text,
+
+            "start": current_start,
+
+            "end": end_position,
 
         })
 
-    for line in lines:
+    for raw_line in lines:
+
+        line = raw_line.rstrip("\r\n")
 
         heading = get_heading_information(line)
 
         if heading:
 
-            if current_heading is None:
-
-                current_heading = heading
-                current_level = heading["level"]
-                current_body = []
-
-                continue
-
             same_or_higher_level = (
 
-                heading["level"] == current_level
+                current_heading is None
+
+                or heading["level"] == current_level
 
                 or (
-
                     isinstance(heading["level"], int)
-
                     and isinstance(current_level, int)
-
                     and heading["level"] < current_level
-
                 )
 
             )
 
             if same_or_higher_level:
 
-                save_section()
+                save_section(position)
 
                 current_heading = heading
+
                 current_level = heading["level"]
+
                 current_body = []
+
+                current_start = position
+
+                position += len(raw_line)
 
                 continue
 
         if current_heading is not None:
-            current_body.append(line)
+            current_body.append(raw_line)
 
-    save_section()
+        position += len(raw_line)
+
+    save_section(position)
+
+    print(
+        f"[TFIDF] Extracted {len(sections)} heading sections."
+    )
 
     return sections
 
@@ -911,36 +1073,31 @@ def get_section_source_chunks(
     reconstructed_document,
 ):
 
-    full_text = reconstructed_document["text"]
-
-    section_text = section["text"]
-
-    heading = section["heading"]
-
-    position = full_text.lower().find(
-        heading.lower()
-    )
-
-    if position < 0:
-        return reconstructed_document["chunks"][:1]
-
-    section_end = position + len(section_text)
+    start = section.get("start", 0)
+    end = section.get("end", 0)
 
     matching_chunks = []
 
     for item in reconstructed_document["chunk_ranges"]:
 
         if (
-            item["end"] > position
-            and item["start"] < section_end
+            item["end"] > start
+            and item["start"] < end
         ):
 
             matching_chunks.append(
                 item["chunk"]
             )
 
+    if not matching_chunks:
+        return reconstructed_document["chunks"][:1]
+
     return matching_chunks
 
+
+# =========================================================
+# SOURCE METADATA
+# =========================================================
 
 def build_source_metadata(chunks):
 
@@ -955,11 +1112,7 @@ def build_source_metadata(chunks):
 
         if isinstance(raw_pages, str):
 
-            for value in re.findall(
-                r"\d+",
-                raw_pages,
-            ):
-
+            for value in re.findall(r"\d+", raw_pages):
                 pages.add(int(value))
 
         elif isinstance(raw_pages, (list, tuple, set)):
@@ -1032,12 +1185,12 @@ def rank_document_sections(
     if not query_terms:
         return None
 
-    query_vector = vectorizer.transform([
-        question
-    ])
+    query_vector = vectorizer.transform([question])
 
     best_match = None
     best_score = 0.0
+
+    table_question = is_table_related_question(question)
 
     for reconstructed_document in reconstructed_documents:
 
@@ -1083,40 +1236,75 @@ def rank_document_sections(
                 vectorizer,
             )
 
-            if not heading_terms:
-                continue
-
             heading_coverage = (
-                len(
-                    query_terms.intersection(
-                        heading_terms
-                    )
-                )
+                len(query_terms.intersection(heading_terms))
                 / len(query_terms)
-            )
+            ) if query_terms else 0.0
 
-            if heading_coverage < MIN_HEADING_COVERAGE:
-                continue
-
-            if heading_score < MIN_HEADING_SIMILARITY:
-                continue
-
-            body_coverage = calculate_weighted_query_coverage(
+            section_coverage = calculate_weighted_query_coverage(
                 question,
                 section["text"],
                 vectorizer,
             )
 
+            table_score = table_content_score(
+                section["body"]
+            )
+
+            table_like = is_table_like_text(
+                section["body"]
+            )
+
+            print(
+                "[TFIDF SECTION DEBUG]",
+                section["heading"],
+                "| heading:",
+                round(heading_score, 4),
+                "| complete:",
+                round(complete_score, 4),
+                "| heading coverage:",
+                round(heading_coverage, 4),
+                "| section coverage:",
+                round(section_coverage, 4),
+                "| body length:",
+                len(section["body"]),
+                "| table:",
+                table_like,
+            )
+
+            # Heading must be relevant.
+            if heading_coverage < MIN_HEADING_COVERAGE:
+                continue
+
+            if complete_score < 0.03:
+                continue
+
+            if section_coverage < 0.40:
+                continue
+
+            if len(section["body"].strip()) < MIN_SECTION_BODY_LENGTH:
+                continue
+
+            # Table-related queries should prefer complete table sections.
+            if table_question and not table_like:
+                continue
+
             phrase_bonus = calculate_exact_phrase_bonus(
                 question,
-                section["heading"],
+                section["text"],
+            )
+
+            structure_bonus = min(
+                table_score,
+                0.30,
             )
 
             score = (
-                0.65 * heading_score
-                + 0.25 * complete_score
-                + 0.10 * body_coverage
+                0.15 * heading_score
+                + 0.40 * complete_score
+                + 0.30 * section_coverage
                 + phrase_bonus
+                + structure_bonus
             )
 
             score = min(score, 1.0)
@@ -1140,11 +1328,35 @@ def rank_document_sections(
 
                     "heading_coverage": heading_coverage,
 
+                    "body_coverage": section_coverage,
+
                     "document": build_source_metadata(
                         source_chunks
                     ),
 
                 }
+
+    if best_match:
+
+        print(
+            "[TFIDF] Best heading section:",
+            best_match["heading"],
+        )
+
+        print(
+            "[TFIDF] Selected section body length:",
+            len(best_match["body"]),
+        )
+
+        print("\n========== SELECTED SECTION BODY ==========")
+        print(best_match["body"])
+        print("========== END SELECTED SECTION BODY ==========\n")
+
+    else:
+
+        print(
+            "[TFIDF] No heading section passed the ranking conditions."
+        )
 
     return best_match
 
@@ -1267,10 +1479,7 @@ def find_best_faq(
                         matching_chunks.append(chunk)
 
                 if not matching_chunks:
-
-                    matching_chunks = (
-                        reconstructed_document["chunks"]
-                    )
+                    matching_chunks = reconstructed_document["chunks"]
 
                 best_pair = {
 
@@ -1311,12 +1520,48 @@ def generate_passage_candidates(chunk_text):
         ):
 
             candidates.append(
+                paragraph + "\n" + paragraphs[index + 1]
+            )
+
+        if index + 1 < len(paragraphs):
+
+            candidates.append(
+                paragraph + "\n" + paragraphs[index + 1]
+            )
+
+        if index + 2 < len(paragraphs):
+
+            candidates.append(
                 paragraph
                 + "\n"
                 + paragraphs[index + 1]
+                + "\n"
+                + paragraphs[index + 2]
             )
 
-    return candidates
+    lines = chunk_text.splitlines()
+
+    for start in range(len(lines)):
+
+        for window_size in (3, 5, 8, 12):
+
+            end = start + window_size
+
+            if end > len(lines):
+                continue
+
+            block = "\n".join(
+                lines[start:end]
+            ).strip()
+
+            if is_table_like_text(block):
+                candidates.append(block)
+
+    return list(dict.fromkeys(
+        item.strip()
+        for item in candidates
+        if item and item.strip()
+    ))
 
 
 # =========================================================
@@ -1373,18 +1618,34 @@ def rank_passages(
             vectorizer,
         )
 
+        if coverage < 0.20:
+            continue
+
         phrase_bonus = calculate_exact_phrase_bonus(
             question,
             passage,
         )
 
-        score = (
-            0.75 * cosine_score
-            + 0.25 * coverage
-            + phrase_bonus
+        structure_bonus = min(
+            table_content_score(passage),
+            0.30,
         )
 
-        score = min(score, 1.0)
+        heading_penalty = (
+            0.15
+            if is_heading(passage)
+            else 0.0
+        )
+
+        score = (
+            0.60 * cosine_score
+            + 0.30 * coverage
+            + phrase_bonus
+            + structure_bonus
+            - heading_penalty
+        )
+
+        score = max(0.0, min(score, 1.0))
 
         if score > best_score:
 
@@ -1565,10 +1826,16 @@ def rank_cross_chunk_candidates(
             candidate["text"],
         )
 
+        structure_bonus = min(
+            table_content_score(candidate["text"]),
+            0.30,
+        )
+
         score = (
-            0.75 * cosine_score
+            0.65 * cosine_score
             + 0.25 * coverage
             + phrase_bonus
+            + structure_bonus
         )
 
         score = min(score, 1.0)
@@ -1671,52 +1938,6 @@ def extract_relevant_passage(
             best_faq["answer"][:MAX_ANSWER_LENGTH]
         )
 
-    sections = extract_heading_sections(
-        chunk_text
-    )
-
-    best_section = None
-    best_score = 0.0
-
-    for section in sections:
-
-        heading_vector = vectorizer.transform([
-            section["heading"]
-        ])
-
-        heading_score = float(
-            cosine_similarity(
-                query_vector,
-                heading_vector,
-            )[0][0]
-        )
-
-        coverage = calculate_weighted_query_coverage(
-            question,
-            section["heading"],
-            vectorizer,
-        )
-
-        if (
-            heading_score >= MIN_HEADING_SIMILARITY
-            and coverage >= MIN_HEADING_COVERAGE
-        ):
-
-            score = (
-                0.75 * heading_score
-                + 0.25 * coverage
-            )
-
-            if score > best_score:
-
-                best_score = score
-                best_section = section
-
-    if best_section:
-        return clean_passage(
-            best_section["text"][:MAX_ANSWER_LENGTH]
-        )
-
     passage = rank_passages(
         question,
         chunk_text,
@@ -1729,6 +1950,43 @@ def extract_relevant_passage(
         )
 
     return ""
+
+
+# =========================================================
+# DEBUG CHUNK INSPECTION
+# =========================================================
+
+def debug_relevant_chunks(question, documents):
+
+    print("\n========== TF-IDF CHUNK DEBUG ==========")
+
+    pattern = re.compile(
+        r"policyholder|servicing|turnaround|IRDA",
+        re.IGNORECASE,
+    )
+
+    for document in documents:
+
+        text = document.get("text", "")
+
+        if pattern.search(text):
+
+            print("\n----------------------------------------")
+
+            print("Chunk ID:", document.get("chunk_id"))
+
+            print("Chunk index:", document.get("chunk_index"))
+
+            print("Pages:", document.get("page_numbers"))
+
+            print("Physical page:", document.get(
+                "physical_page_number"
+            ))
+
+            print("Text:")
+            print(text[:4000])
+
+    print("\n========== END CHUNK DEBUG ==========\n")
 
 
 # =========================================================
@@ -1896,6 +2154,11 @@ def search_tfidf(
             reverse=True,
         )
 
+        debug_relevant_chunks(
+            query,
+            _documents,
+        )
+
         best_score = (
             results[0]["similarity"]
             if results
@@ -1956,13 +2219,8 @@ def search_tfidf(
                 best_faq["question"],
             )
 
-            print(
-                "[TFIDF] FAQ score:",
-                round(best_faq["similarity"], 4),
-            )
-
         # -------------------------------------------------
-        # SECOND: FULL DOCUMENT SECTION MATCHING
+        # SECOND: COMPLETE DOCUMENT SECTION
         # -------------------------------------------------
 
         if not answer:
@@ -1993,11 +2251,8 @@ def search_tfidf(
                 )
 
                 print(
-                    "[TFIDF] Heading score:",
-                    round(
-                        best_section["heading_similarity"],
-                        4,
-                    ),
+                    "[TFIDF] Section body length:",
+                    len(best_section["body"]),
                 )
 
         # -------------------------------------------------
@@ -2035,14 +2290,6 @@ def search_tfidf(
                     cross_chunk_match["end_chunk_index"],
                 )
 
-                print(
-                    "[TFIDF] Cross-chunk coverage:",
-                    round(
-                        cross_chunk_match["coverage"],
-                        4,
-                    ),
-                )
-
         # -------------------------------------------------
         # FOURTH: NORMAL PASSAGE MATCHING
         # -------------------------------------------------
@@ -2053,9 +2300,19 @@ def search_tfidf(
                 "[TFIDF] Searching normal passages..."
             )
 
+            passage_limit = min(
+                MAX_PASSAGE_SEARCH_CHUNKS,
+                len(_documents),
+            )
+
+            passage_documents = [
+                _documents[int(index)]
+                for index in ranked_indices[:passage_limit]
+            ]
+
             best_passage_score = 0.0
 
-            for document in results:
+            for document in passage_documents:
 
                 passage = rank_passages(
                     query,
@@ -2103,7 +2360,6 @@ def search_tfidf(
 
             }
 
-        # Final cleanup before returning the answer.
         answer = clean_passage(answer)
 
         print("\n========== TF-IDF RESULT ==========")
