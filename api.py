@@ -28,6 +28,7 @@ from processing.vector_store import run_vector_pipeline
 from processing.retrieval import semantic_search
 from processing.ollama_generator import generate_answer
 from processing.rule_based_generator import rule_based_answer
+
 from processing.tfidf_generator import (
     tfidf_answer,
     refresh_tfidf_index,
@@ -56,9 +57,10 @@ app = FastAPI(
     title="PDF Extraction and RAG Engine",
     description=(
         "PDF extraction, cleaning, chunking, embeddings, "
-        "Redis retrieval, and multiple answer-generation modes."
+        "Redis retrieval, TF-IDF retrieval, and multiple "
+        "answer-generation modes."
     ),
-    version="5.0.0",
+    version="5.1.0",
 )
 
 
@@ -93,6 +95,7 @@ CLEANED_INPUT_DIR = PROJECT_DIR / "parsed_output" / "cleaned"
 # =========================================================
 
 class AskRequest(BaseModel):
+
     question: str = Field(
         ...,
         min_length=1,
@@ -111,10 +114,11 @@ class AskRequest(BaseModel):
         "llm",
         "rule_based",
         "tfidf",
-    ] = "llm"
+    ] = "tfidf"
 
 
 class CreateConversationRequest(BaseModel):
+
     title: str | None = Field(
         default=None,
         max_length=100,
@@ -127,15 +131,20 @@ class CreateConversationRequest(BaseModel):
 
 @app.get("/")
 def home():
+
     return {
         "message": "PDF Extraction and RAG Engine is running",
-        "version": "5.0.0",
+        "version": "5.1.0",
         "docs": "/docs",
+
         "answer_modes": {
             "llm": "Ollama",
             "rule_based": "Rule-Based QA",
             "tfidf": "TF-IDF Retrieval",
         },
+
+        "default_answer_mode": "tfidf",
+
         "endpoints": {
             "full_pdf_text": "/extract/full",
             "page_wise_text": "/extract/page-wise",
@@ -152,6 +161,7 @@ def home():
 
 @app.get("/conversations")
 async def get_all_conversations():
+
     conversations = await run_in_threadpool(
         list_conversations
     )
@@ -167,6 +177,7 @@ async def get_all_conversations():
 async def create_new_conversation(
     request: CreateConversationRequest | None = None,
 ):
+
     title = request.title if request else None
 
     conversation = await run_in_threadpool(
@@ -182,6 +193,7 @@ async def create_new_conversation(
 
 @app.get("/conversations/{conversation_id}")
 async def get_one_conversation(conversation_id: str):
+
     conversation = await run_in_threadpool(
         get_conversation,
         conversation_id,
@@ -193,11 +205,14 @@ async def get_one_conversation(conversation_id: str):
             detail="Conversation not found.",
         )
 
-    return {"conversation": conversation}
+    return {
+        "conversation": conversation
+    }
 
 
 @app.delete("/conversations/{conversation_id}")
 async def remove_conversation(conversation_id: str):
+
     deleted = await run_in_threadpool(
         delete_conversation,
         conversation_id,
@@ -221,6 +236,7 @@ async def remove_conversation(conversation_id: str):
 # =========================================================
 
 def get_safe_filename(filename):
+
     stem = Path(filename).stem
 
     stem = re.sub(
@@ -233,6 +249,7 @@ def get_safe_filename(filename):
 
 
 def save_raw_json(data, output_filename):
+
     RAW_OUTPUT_DIR.mkdir(
         parents=True,
         exist_ok=True,
@@ -240,7 +257,11 @@ def save_raw_json(data, output_filename):
 
     output_path = RAW_OUTPUT_DIR / output_filename
 
-    with output_path.open("w", encoding="utf-8") as file:
+    with output_path.open(
+        "w",
+        encoding="utf-8",
+    ) as file:
+
         json.dump(
             data,
             file,
@@ -256,18 +277,23 @@ def save_raw_json(data, output_filename):
 # =========================================================
 
 def parse_page_numbers(page_input, total_pages):
+
     if not page_input or not page_input.strip():
         return list(range(1, total_pages + 1))
 
     selected_pages = []
 
     for part in page_input.split(","):
+
         part = part.strip()
 
         if not part:
-            raise ValueError("Empty page selection found.")
+            raise ValueError(
+                "Empty page selection found."
+            )
 
         if "-" in part:
+
             values = part.split("-")
 
             if len(values) != 2:
@@ -278,6 +304,7 @@ def parse_page_numbers(page_input, total_pages):
             try:
                 start = int(values[0].strip())
                 end = int(values[1].strip())
+
             except ValueError:
                 raise ValueError(
                     f"Invalid page range: {part}"
@@ -298,8 +325,10 @@ def parse_page_numbers(page_input, total_pages):
             )
 
         else:
+
             try:
                 page_number = int(part)
+
             except ValueError:
                 raise ValueError(
                     f"Invalid page number: {part}"
@@ -312,7 +341,11 @@ def parse_page_numbers(page_input, total_pages):
 
             selected_pages.append(page_number)
 
-    if any(page > total_pages for page in selected_pages):
+    if any(
+        page > total_pages
+        for page in selected_pages
+    ):
+
         raise ValueError(
             f"PDF contains only {total_pages} physical pages."
         )
@@ -325,6 +358,7 @@ def parse_page_numbers(page_input, total_pages):
 # =========================================================
 
 def get_page_text(page_data):
+
     if not isinstance(page_data, dict):
         return ""
 
@@ -334,6 +368,7 @@ def get_page_text(page_data):
         "extracted_text",
         "plain_text",
     ):
+
         value = page_data.get(key)
 
         if isinstance(value, str):
@@ -342,15 +377,21 @@ def get_page_text(page_data):
     blocks = page_data.get("blocks", [])
 
     if isinstance(blocks, list):
+
         text_parts = []
 
         for block in blocks:
+
             if not isinstance(block, dict):
                 continue
 
             block_text = block.get("text")
 
-            if isinstance(block_text, str) and block_text.strip():
+            if (
+                isinstance(block_text, str)
+                and block_text.strip()
+            ):
+
                 text_parts.append(block_text)
 
         return "\n".join(text_parts)
@@ -363,17 +404,28 @@ def get_page_text(page_data):
 # =========================================================
 
 def format_page_wise_result(extraction_result):
-    parser_pages = extraction_result.get("pages", [])
+
+    parser_pages = extraction_result.get(
+        "pages",
+        [],
+    )
 
     formatted_pages = []
 
-    for index, page_data in enumerate(parser_pages, start=1):
+    for index, page_data in enumerate(
+        parser_pages,
+        start=1,
+    ):
+
         if not isinstance(page_data, dict):
             continue
 
         page_number = page_data.get(
             "physical_page_number",
-            page_data.get("page_number", index),
+            page_data.get(
+                "page_number",
+                index,
+            ),
         )
 
         formatted_pages.append({
@@ -389,6 +441,7 @@ def format_page_wise_result(extraction_result):
 # =========================================================
 
 def format_logical_page_wise_result(extraction_result):
+
     parser_logical_pages = extraction_result.get(
         "logical_pages",
         [],
@@ -400,23 +453,33 @@ def format_logical_page_wise_result(extraction_result):
         parser_logical_pages,
         start=1,
     ):
+
         if not isinstance(page_data, dict):
             continue
 
         formatted_logical_pages.append({
+
             "logical_page_number": page_data.get(
                 "logical_page_number",
                 index,
             ),
+
             "physical_page_number": page_data.get(
                 "physical_page_number"
             ),
+
             "side": page_data.get("side"),
+
             "text": get_page_text(page_data),
-            "region_bbox": page_data.get("region_bbox"),
+
+            "region_bbox": page_data.get(
+                "region_bbox"
+            ),
+
             "page_information": page_data.get(
                 "page_information"
             ),
+
         })
 
     return formatted_logical_pages
@@ -426,10 +489,15 @@ def format_logical_page_wise_result(extraction_result):
 # SHARED PDF PROCESSING
 # =========================================================
 
-async def process_uploaded_pdf(file, page_numbers=None):
+async def process_uploaded_pdf(
+    file,
+    page_numbers=None,
+):
+
     filename = file.filename or ""
 
     if not filename.lower().endswith(".pdf"):
+
         raise HTTPException(
             status_code=400,
             detail="Please upload a PDF file.",
@@ -438,21 +506,31 @@ async def process_uploaded_pdf(file, page_numbers=None):
     pdf_bytes = await file.read()
 
     if not pdf_bytes:
+
         raise HTTPException(
             status_code=400,
             detail="Uploaded PDF is empty.",
         )
 
     try:
+
         with tempfile.TemporaryDirectory() as temp_dir:
+
             pdf_path = Path(temp_dir) / "uploaded.pdf"
+
             pdf_path.write_bytes(pdf_bytes)
 
-            with pymupdf.open(str(pdf_path)) as document:
+            with pymupdf.open(
+                str(pdf_path)
+            ) as document:
+
                 if document.needs_pass:
+
                     raise HTTPException(
                         status_code=400,
-                        detail="Encrypted PDFs are not supported yet.",
+                        detail=(
+                            "Encrypted PDFs are not supported yet."
+                        ),
                     )
 
                 total_pages = document.page_count
@@ -470,16 +548,22 @@ async def process_uploaded_pdf(file, page_numbers=None):
             )
 
             return {
+
                 "filename": filename,
+
                 "total_physical_pages": total_pages,
+
                 "selected_physical_pages": selected_pages,
+
                 "extraction_result": extraction_result,
+
             }
 
     except HTTPException:
         raise
 
     except Exception as error:
+
         traceback.print_exc()
 
         raise HTTPException(
@@ -491,6 +575,7 @@ async def process_uploaded_pdf(file, page_numbers=None):
         )
 
     finally:
+
         await file.close()
 
 
@@ -499,12 +584,19 @@ async def process_uploaded_pdf(file, page_numbers=None):
 # =========================================================
 
 @app.post("/extract/full")
-async def extract_full_pdf(file: UploadFile = File(...)):
+async def extract_full_pdf(
+    file: UploadFile = File(...),
+):
+
     result = await process_uploaded_pdf(file)
 
-    extraction_result = result["extraction_result"]
+    extraction_result = result[
+        "extraction_result"
+    ]
 
-    pages = format_page_wise_result(extraction_result)
+    pages = format_page_wise_result(
+        extraction_result
+    )
 
     logical_pages = format_logical_page_wise_result(
         extraction_result
@@ -517,17 +609,30 @@ async def extract_full_pdf(file: UploadFile = File(...)):
     )
 
     response_data = {
+
         "filename": result["filename"],
-        "total_physical_pages": result["total_physical_pages"],
+
+        "total_physical_pages": result[
+            "total_physical_pages"
+        ],
+
         "total_extracted_pages": len(pages),
+
         "total_logical_pages": len(logical_pages),
+
         "total_characters": len(full_text),
+
         "full_text": full_text,
+
         "pages": pages,
+
         "logical_pages": logical_pages,
+
     }
 
-    safe_name = get_safe_filename(result["filename"])
+    safe_name = get_safe_filename(
+        result["filename"]
+    )
 
     output_path = save_raw_json(
         response_data,
@@ -550,10 +655,13 @@ async def extract_page_wise(
     file: UploadFile = File(...),
     pages: str = Form(default=""),
 ):
+
     filename = file.filename or ""
 
     try:
+
         if not filename.lower().endswith(".pdf"):
+
             raise HTTPException(
                 status_code=400,
                 detail="Please upload a PDF file.",
@@ -562,30 +670,42 @@ async def extract_page_wise(
         pdf_bytes = await file.read()
 
         if not pdf_bytes:
+
             raise HTTPException(
                 status_code=400,
                 detail="Uploaded PDF is empty.",
             )
 
         with tempfile.TemporaryDirectory() as temp_dir:
+
             pdf_path = Path(temp_dir) / "uploaded.pdf"
+
             pdf_path.write_bytes(pdf_bytes)
 
-            with pymupdf.open(str(pdf_path)) as document:
+            with pymupdf.open(
+                str(pdf_path)
+            ) as document:
+
                 if document.needs_pass:
+
                     raise HTTPException(
                         status_code=400,
-                        detail="Encrypted PDFs are not supported yet.",
+                        detail=(
+                            "Encrypted PDFs are not supported yet."
+                        ),
                     )
 
                 total_pages = document.page_count
 
             try:
+
                 selected_pages = parse_page_numbers(
                     pages,
                     total_pages,
                 )
+
             except ValueError as error:
+
                 raise HTTPException(
                     status_code=400,
                     detail=str(error),
@@ -608,22 +728,35 @@ async def extract_page_wise(
             )
 
             response_data = {
+
                 "filename": filename,
+
                 "total_physical_pages": total_pages,
+
                 "selected_physical_pages": selected_pages,
-                "processed_page_count": len(formatted_pages),
+
+                "processed_page_count": len(
+                    formatted_pages
+                ),
+
                 "total_logical_pages": len(
                     formatted_logical_pages
                 ),
+
                 "pages": formatted_pages,
+
                 "logical_pages": formatted_logical_pages,
+
                 "statistics": extraction_result.get(
                     "statistics",
                     {},
                 ),
+
             }
 
-            safe_name = get_safe_filename(filename)
+            safe_name = get_safe_filename(
+                filename
+            )
 
             output_path = save_raw_json(
                 response_data,
@@ -640,6 +773,7 @@ async def extract_page_wise(
         raise
 
     except Exception as error:
+
         traceback.print_exc()
 
         raise HTTPException(
@@ -651,6 +785,7 @@ async def extract_page_wise(
         )
 
     finally:
+
         await file.close()
 
 
@@ -660,18 +795,22 @@ async def extract_page_wise(
 
 @app.post("/vectorize")
 async def vectorize_document():
+
     CLEANED_INPUT_DIR.mkdir(
         parents=True,
         exist_ok=True,
     )
 
     cleaned_files = [
+
         file
         for file in CLEANED_INPUT_DIR.glob("*.json")
         if file.is_file()
+
     ]
 
     if not cleaned_files:
+
         raise HTTPException(
             status_code=404,
             detail=(
@@ -686,37 +825,48 @@ async def vectorize_document():
     )
 
     try:
+
         result = await run_in_threadpool(
             run_vector_pipeline,
             str(latest_file),
         )
 
-        # Clear old LLM cache after rebuilding the Redis index.
-        await run_in_threadpool(clear_cache)
+        # Preserve existing Ollama cache behavior.
+        await run_in_threadpool(
+            clear_cache
+        )
 
-        # Rebuild TF-IDF from the same chunks stored in Redis.
+        # Rebuild TF-IDF index from the same Redis chunks.
         tfidf_info = await run_in_threadpool(
             refresh_tfidf_index
         )
 
         return {
+
             "message": (
                 "Chunking, embedding, Redis storage, "
                 "and TF-IDF indexing completed successfully."
             ),
+
             "selected_file": latest_file.name,
+
             "result": result,
+
             "tfidf_index": tfidf_info,
+
             "answer_cache": "cleared",
+
         }
 
     except ValueError as error:
+
         raise HTTPException(
             status_code=400,
             detail=str(error),
         )
 
     except Exception as error:
+
         traceback.print_exc()
 
         raise HTTPException(
@@ -732,7 +882,11 @@ async def vectorize_document():
 # RETRIEVAL QUERY
 # =========================================================
 
-def build_retrieval_query(question, conversation_history=None):
+def build_retrieval_query(
+    question,
+    conversation_history=None,
+):
+
     """
     Retrieval uses only the current question.
 
@@ -750,22 +904,34 @@ def build_retrieval_query(question, conversation_history=None):
 # =========================================================
 
 def build_sources(retrieved_chunks):
+
     sources = []
 
     for chunk in retrieved_chunks:
+
         if not isinstance(chunk, dict):
             continue
 
         sources.append({
+
             "document": chunk.get("source_file"),
+
             "physical_page_number": chunk.get(
                 "physical_page_number"
             ),
+
             "logical_page_number": chunk.get(
                 "logical_page_number"
             ),
-            "chunk_index": chunk.get("chunk_index"),
-            "distance": chunk.get("distance"),
+
+            "chunk_index": chunk.get(
+                "chunk_index"
+            ),
+
+            "distance": chunk.get(
+                "distance"
+            ),
+
         })
 
     return sources
@@ -783,15 +949,29 @@ def build_ask_response(
     retrieved_chunks,
     conversation_id,
 ):
+
     return {
+
         "question": question,
+
         "answer": answer,
+
         "answer_mode": answer_mode,
+
         "engine": engine_name,
-        "retrieved_chunks_count": len(retrieved_chunks),
-        "sources": build_sources(retrieved_chunks),
+
+        "retrieved_chunks_count": len(
+            retrieved_chunks
+        ),
+
+        "sources": build_sources(
+            retrieved_chunks
+        ),
+
         "cache_hit": False,
+
         "conversation_id": conversation_id,
+
     }
 
 
@@ -806,6 +986,7 @@ async def save_ask_messages(
     answer_mode,
     engine_name,
 ):
+
     if not conversation_id:
         return
 
@@ -831,21 +1012,27 @@ async def save_ask_messages(
 # =========================================================
 
 @app.post("/ask")
-async def ask_question(request: AskRequest):
+async def ask_question(
+    request: AskRequest,
+):
+
     total_start = perf_counter()
 
     question = request.question.strip()
 
     if not question:
+
         raise HTTPException(
             status_code=400,
             detail="Question cannot be empty.",
         )
 
     answer_mode = request.answer_mode
+
     conversation_id = request.conversation_id
 
     conversation_history = []
+
     timings = {}
 
     try:
@@ -855,12 +1042,14 @@ async def ask_question(request: AskRequest):
         # -------------------------------------------------
 
         if conversation_id:
+
             conversation = await run_in_threadpool(
                 get_conversation,
                 conversation_id,
             )
 
             if conversation is None:
+
                 raise HTTPException(
                     status_code=404,
                     detail="Conversation not found.",
@@ -871,10 +1060,16 @@ async def ask_question(request: AskRequest):
                 [],
             )
 
-            if not isinstance(conversation_history, list):
+            if not isinstance(
+                conversation_history,
+                list,
+            ):
+
                 conversation_history = []
 
-        has_history = bool(conversation_history)
+        has_history = bool(
+            conversation_history
+        )
 
         # -------------------------------------------------
         # STEP 2: LLM CACHE LOOKUP
@@ -882,7 +1077,11 @@ async def ask_question(request: AskRequest):
 
         cached_response = None
 
-        if answer_mode == "llm" and not has_history:
+        if (
+            answer_mode == "llm"
+            and not has_history
+        ):
+
             stage_start = perf_counter()
 
             cached_response = await run_in_threadpool(
@@ -901,21 +1100,32 @@ async def ask_question(request: AskRequest):
         # -------------------------------------------------
 
         if cached_response is not None:
+
             print("\n[ASK] LLM CACHE HIT")
 
             response_data = {
+
                 **cached_response,
+
                 "question": question,
+
                 "answer_mode": "llm",
+
                 "engine": "Ollama",
+
                 "cache_hit": True,
+
                 "conversation_id": conversation_id,
+
             }
 
             await save_ask_messages(
                 conversation_id=conversation_id,
                 question=question,
-                answer=response_data.get("answer", ""),
+                answer=response_data.get(
+                    "answer",
+                    "",
+                ),
                 answer_mode="llm",
                 engine_name="Ollama",
             )
@@ -930,7 +1140,10 @@ async def ask_question(request: AskRequest):
             return response_data
 
         print("\n[ASK] CACHE MISS")
-        print(f"[ASK] Selected answer mode: {answer_mode}")
+
+        print(
+            f"[ASK] Selected answer mode: {answer_mode}"
+        )
 
         retrieval_query = build_retrieval_query(
             question,
@@ -943,6 +1156,7 @@ async def ask_question(request: AskRequest):
         )
 
         retrieved_chunks = []
+
         tfidf_result = None
 
         # -------------------------------------------------
@@ -950,7 +1164,10 @@ async def ask_question(request: AskRequest):
         # -------------------------------------------------
 
         if answer_mode == "tfidf":
-            print("[DEBUG] Starting TF-IDF answer generation")
+
+            print(
+                "[DEBUG] Starting TF-IDF answer generation"
+            )
 
             stage_start = perf_counter()
 
@@ -960,19 +1177,30 @@ async def ask_question(request: AskRequest):
                 request.top_k,
             )
 
-            if not isinstance(tfidf_result, dict):
+            if not isinstance(
+                tfidf_result,
+                dict,
+            ):
+
                 raise TypeError(
                     "tfidf_answer must return a dictionary."
                 )
 
-            answer = tfidf_result.get("answer", "")
+            answer = tfidf_result.get(
+                "answer",
+                "",
+            )
 
             retrieved_chunks = tfidf_result.get(
                 "retrieved_chunks",
                 [],
             )
 
-            if not isinstance(retrieved_chunks, list):
+            if not isinstance(
+                retrieved_chunks,
+                list,
+            ):
+
                 retrieved_chunks = []
 
             engine_name = tfidf_result.get(
@@ -986,21 +1214,31 @@ async def ask_question(request: AskRequest):
             )
 
             print(
-                f"[ASK] TF-IDF completed: "
-                f"{timings['tfidf_processing_ms']} ms"
+                "[ASK] TF-IDF completed:",
+                timings["tfidf_processing_ms"],
+                "ms",
+            )
+
+            print(
+                "[ASK] TF-IDF retrieved chunks:",
+                len(retrieved_chunks),
             )
 
         # -------------------------------------------------
         # STEP 4: SEMANTIC RETRIEVAL
-        # Only required for LLM and Rule-Based modes.
+        # Ollama and Rule-Based modes only.
         # -------------------------------------------------
 
         else:
+
             stage_start = perf_counter()
 
-            print("[DEBUG] Starting semantic_search")
+            print(
+                "[DEBUG] Starting semantic_search"
+            )
 
             try:
+
                 retrieved_chunks = await run_in_threadpool(
                     semantic_search,
                     retrieval_query,
@@ -1008,20 +1246,31 @@ async def ask_question(request: AskRequest):
                 )
 
             except Exception:
-                print("\n[DEBUG] ERROR INSIDE semantic_search")
+
+                print(
+                    "\n[DEBUG] ERROR INSIDE semantic_search"
+                )
+
                 traceback.print_exc()
+
                 raise
 
             if retrieved_chunks is None:
                 retrieved_chunks = []
 
-            if not isinstance(retrieved_chunks, (list, tuple)):
+            if not isinstance(
+                retrieved_chunks,
+                (list, tuple),
+            ):
+
                 raise TypeError(
                     "semantic_search must return a list or tuple, "
                     f"but returned {type(retrieved_chunks).__name__}."
                 )
 
-            retrieved_chunks = list(retrieved_chunks)
+            retrieved_chunks = list(
+                retrieved_chunks
+            )
 
             timings["retrieval_ms"] = round(
                 (perf_counter() - stage_start) * 1000,
@@ -1029,13 +1278,14 @@ async def ask_question(request: AskRequest):
             )
 
             print(
-                f"[ASK] Retrieval completed: "
-                f"{timings['retrieval_ms']} ms"
+                "[ASK] Retrieval completed:",
+                timings["retrieval_ms"],
+                "ms",
             )
 
             print(
-                f"[ASK] Retrieved chunks: "
-                f"{len(retrieved_chunks)}"
+                "[ASK] Retrieved chunks:",
+                len(retrieved_chunks),
             )
 
             # ---------------------------------------------
@@ -1045,6 +1295,7 @@ async def ask_question(request: AskRequest):
             stage_start = perf_counter()
 
             if not retrieved_chunks:
+
                 answer = (
                     "I could not find relevant information "
                     "in the indexed document."
@@ -1057,7 +1308,10 @@ async def ask_question(request: AskRequest):
                 )
 
             elif answer_mode == "llm":
-                print("[DEBUG] Starting generate_answer")
+
+                print(
+                    "[DEBUG] Starting generate_answer"
+                )
 
                 answer = await run_in_threadpool(
                     generate_answer,
@@ -1069,7 +1323,10 @@ async def ask_question(request: AskRequest):
                 engine_name = "Ollama"
 
             elif answer_mode == "rule_based":
-                print("[DEBUG] Starting rule_based_answer")
+
+                print(
+                    "[DEBUG] Starting rule_based_answer"
+                )
 
                 answer = await run_in_threadpool(
                     rule_based_answer,
@@ -1080,6 +1337,7 @@ async def ask_question(request: AskRequest):
                 engine_name = "Rule-Based QA"
 
             else:
+
                 raise HTTPException(
                     status_code=400,
                     detail="Invalid answer mode.",
@@ -1091,9 +1349,16 @@ async def ask_question(request: AskRequest):
             )
 
             if answer_mode == "llm":
-                timings["ollama_generation_ms"] = generation_time
+
+                timings["ollama_generation_ms"] = (
+                    generation_time
+                )
+
             else:
-                timings["rule_based_processing_ms"] = generation_time
+
+                timings["rule_based_processing_ms"] = (
+                    generation_time
+                )
 
         # -------------------------------------------------
         # STEP 6: NORMALIZE ANSWER
@@ -1103,6 +1368,7 @@ async def ask_question(request: AskRequest):
             answer = str(answer)
 
         if not answer.strip():
+
             answer = (
                 "I could not generate an answer from the "
                 "available document information."
@@ -1113,21 +1379,44 @@ async def ask_question(request: AskRequest):
         # -------------------------------------------------
 
         response_data = build_ask_response(
+
             question=question,
+
             answer=answer,
+
             answer_mode=answer_mode,
+
             engine_name=engine_name,
+
             retrieved_chunks=retrieved_chunks,
+
             conversation_id=conversation_id,
+
         )
 
-        # Include TF-IDF confidence when available.
+        # -------------------------------------------------
+        # STEP 7A: INCLUDE TF-IDF METADATA
+        # -------------------------------------------------
+
         if (
             answer_mode == "tfidf"
             and tfidf_result is not None
         ):
-            response_data["confidence"] = tfidf_result.get(
-                "confidence"
+
+            response_data["confidence"] = (
+                tfidf_result.get("confidence")
+            )
+
+            response_data["retrieval_method"] = (
+                tfidf_result.get("retrieval_method")
+            )
+
+            response_data["matched_faq"] = (
+                tfidf_result.get("matched_faq")
+            )
+
+            response_data["retrieval_metadata"] = (
+                tfidf_result.get("retrieval_metadata")
             )
 
         # -------------------------------------------------
@@ -1151,12 +1440,17 @@ async def ask_question(request: AskRequest):
             and retrieved_chunks
             and not has_history
         ):
+
             stage_start = perf_counter()
 
             cache_payload = {
+
                 key: value
+
                 for key, value in response_data.items()
+
                 if key != "conversation_id"
+
             }
 
             await run_in_threadpool(
@@ -1171,7 +1465,9 @@ async def ask_question(request: AskRequest):
                 2,
             )
 
-            print("[ASK] LLM answer saved in SQLite cache.")
+            print(
+                "[ASK] LLM answer saved in SQLite cache."
+            )
 
         # -------------------------------------------------
         # STEP 10: PERFORMANCE
@@ -1184,12 +1480,19 @@ async def ask_question(request: AskRequest):
 
         response_data["timings"] = timings
 
-        print("\n========== ASK PERFORMANCE ==========")
+        print(
+            "\n========== ASK PERFORMANCE =========="
+        )
 
         for stage, duration in timings.items():
-            print(f"{stage}: {duration} ms")
 
-        print("=====================================\n")
+            print(
+                f"{stage}: {duration} ms"
+            )
+
+        print(
+            "=====================================\n"
+        )
 
         return response_data
 
@@ -1197,9 +1500,16 @@ async def ask_question(request: AskRequest):
         raise
 
     except Exception as error:
-        print("\n========== ASK ERROR ==========")
+
+        print(
+            "\n========== ASK ERROR =========="
+        )
+
         traceback.print_exc()
-        print("================================\n")
+
+        print(
+            "================================\n"
+        )
 
         raise HTTPException(
             status_code=500,

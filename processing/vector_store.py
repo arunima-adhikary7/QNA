@@ -8,7 +8,8 @@ from pathlib import Path
 
 import numpy as np
 import redis
-
+from collections import defaultdict, Counter
+import math
 from redis.commands.search.field import (
     TextField,
     TagField,
@@ -56,7 +57,17 @@ EF_CONSTRUCTION = 200
 
 MIN_BOUNDARY_RATIO = 0.50
 
+# =========================================================
+# BM25 + RRF CONFIGURATION
+# =========================================================
 
+BM25_K1 = 1.5
+BM25_B = 0.75
+
+RRF_K = 60
+
+# Keep the strongest candidates from the fused ranking.
+MAX_FUSED_CANDIDATES = 40
 # =========================================================
 # FAQ DETECTION
 # =========================================================
